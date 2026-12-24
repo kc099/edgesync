@@ -22,7 +22,8 @@ urlpatterns = [
     path('api/mqtt/user-info/', views.user_mqtt_info, name='user-mqtt-info'),
     path('api/mqtt/delete-hosted/', views.delete_hosted_cluster, name='delete-hosted-cluster'),
     path('api/acls/', views.acl_list_create, name='acl-list-create'),
-    path('api/acls/<str:acl_id>/', views.acl_detail, name='acl-detail'),
+    # path, not str: ACL ids are 'username:topic' and topics contain '/'
+    path('api/acls/<path:acl_id>/', views.acl_detail, name='acl-detail'),
     
     # Device Management
     path('api/devices/<uuid:device_uuid>/regenerate-token/', views.regenerate_device_token, name='device-regenerate-token'),

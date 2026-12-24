@@ -10,8 +10,8 @@ from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter
 from drf_spectacular.openapi import OpenApiTypes
-from .models import MqttCluster, MqttTopic, MqttActivity, Device
-from user.models import MosquittoUser, UserProfile, Organization
+from .models import MqttCluster, MqttTopic, MqttActivity, Device, MosquittoUser, MosquittoACL, MosquittoSuperuser
+from user.models import UserProfile, Organization
 from .serializers import (
     MqttClusterSerializer, MqttClusterListSerializer,
     MqttTopicSerializer, MqttActivitySerializer, ACLSerializer,
@@ -118,12 +118,9 @@ def set_mqtt_password(request):
                 'error': 'Username can only contain letters, numbers, and underscores'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Check if username already exists in mosquitto database
+        # Check if username already exists in the broker auth table
         try:
-            from django.db import connections
-            cursor = connections['mosquitto'].cursor()
-            cursor.execute("SELECT COUNT(*) FROM mosquitto_users WHERE username = %s", [username])
-            username_exists = cursor.fetchone()[0] > 0
+            username_exists = MosquittoUser.objects.filter(username=username).exists()
             
             # If username exists, check if it belongs to the current user
             if username_exists and profile.mqtt_username != username:
@@ -147,15 +144,12 @@ def set_mqtt_password(request):
                 if password:
                     # Update password
                     hashed_password = MosquittoUser.create_pbkdf2_password(password)
-                    cursor.execute(
-                        "UPDATE mosquitto_users SET password = %s WHERE username = %s",
-                        [hashed_password, username]
-                    )
+                    MosquittoUser.objects.filter(username=username).update(password=hashed_password)
                 # If no password provided, just update username in profile (already done above)
             else:
                 # Delete old username if it's different and create new one
                 if old_username and old_username != username:
-                    cursor.execute("DELETE FROM mosquitto_users WHERE username = %s", [old_username])
+                    MosquittoUser.objects.filter(username=old_username).delete()
                 
                 # Insert new user (password is required for new users)
                 if not password:
@@ -164,11 +158,10 @@ def set_mqtt_password(request):
                     }, status=status.HTTP_400_BAD_REQUEST)
                 
                 hashed_password = MosquittoUser.create_pbkdf2_password(password)
-                cursor.execute(
-                    "INSERT INTO mosquitto_users (username, password) VALUES (%s, %s)",
-                    [username, hashed_password]
+                MosquittoUser.objects.update_or_create(
+                    username=username,
+                    defaults={'password': hashed_password, 'user': request.user},
                 )
-            cursor.execute("COMMIT")
             
             # Update profile
             profile.mqtt_password_set = True
@@ -282,10 +275,7 @@ def acl_list_create(request):
     
     if request.method == 'GET':
         try:
-            from django.db import connections
-            cursor = connections['mosquitto'].cursor()
-            cursor.execute("SELECT topic, rw FROM mosquitto_acls WHERE username = %s", [mqtt_username])
-            rows = cursor.fetchall()
+            rows = MosquittoACL.objects.filter(username=mqtt_username).values_list('topic', 'rw')
             
             data = []
             for idx, row in enumerate(rows):
@@ -316,13 +306,7 @@ def acl_list_create(request):
             return Response({'error': 'Invalid accessType. Must be 1(read), 2(write), 3(read/write), or 4(subscribe)'}, status=400)
         
         try:
-            from django.db import connections
-            cursor = connections['mosquitto'].cursor()
-            cursor.execute(
-                "INSERT INTO mosquitto_acls (username, topic, rw) VALUES (%s, %s, %s)",
-                [mqtt_username, topic, access]
-            )
-            cursor.execute("COMMIT")
+            MosquittoACL.objects.get_or_create(username=mqtt_username, topic=topic, rw=access)
             
             # Return the composite ID
             acl_id = f"{mqtt_username}:{topic}"
@@ -387,17 +371,10 @@ def acl_detail(request, acl_id):
         if acl_username != mqtt_username:
             return Response({'error': 'Access denied'}, status=403)
         
-        from django.db import connections
-        cursor = connections['mosquitto'].cursor()
-        
-        # Check if the ACL exists
-        cursor.execute("SELECT COUNT(*) FROM mosquitto_acls WHERE username = %s AND topic = %s", [mqtt_username, topic])
-        if cursor.fetchone()[0] == 0:
+        acls = MosquittoACL.objects.filter(username=mqtt_username, topic=topic)
+        if not acls.exists():
             return Response({'error': 'ACL not found'}, status=404)
-        
-        # Delete the ACL
-        cursor.execute("DELETE FROM mosquitto_acls WHERE username = %s AND topic = %s", [mqtt_username, topic])
-        cursor.execute("COMMIT")
+        acls.delete()
         
         return Response(status=204)
         
@@ -480,35 +457,10 @@ class MqttClusterViewSet(viewsets.ModelViewSet):
                 print(f"Deleting hosted cluster for user: {request.user.username}, mqtt_username: {mqtt_username}")
                 
                 if mqtt_username:
-                    from django.db import connections
-                    cursor = connections['mosquitto'].cursor()
-                    
-                    # First get the user_id from users table
-                    cursor.execute("SELECT id FROM users WHERE username = %s", [mqtt_username])
-                    user_result = cursor.fetchone()
-                    
-                    if user_result:
-                        user_id = user_result[0]
-                        print(f"Found user_id {user_id} for username {mqtt_username}")
-                        
-                        # Delete all ACLs for this user (from real table, not view)
-                        cursor.execute("DELETE FROM user_acls WHERE user_id = %s", [user_id])
-                        acl_count = cursor.rowcount
-                        print(f"Deleted {acl_count} ACL entries for user_id {user_id}")
-                        
-                        # Delete user credentials (from real table, not view)
-                        cursor.execute("DELETE FROM users WHERE id = %s", [user_id])
-                        user_count = cursor.rowcount
-                        print(f"Deleted {user_count} user entries for user_id {user_id}")
-                        
-                        # Delete from superusers if exists (this might be a real table)
-                        cursor.execute("DELETE FROM mosquitto_superusers WHERE username = %s", [mqtt_username])
-                        super_count = cursor.rowcount
-                        print(f"Deleted {super_count} superuser entries for {mqtt_username}")
-                        
-                        cursor.execute("COMMIT")
-                    else:
-                        print(f"User {mqtt_username} not found in users table")
+                    acl_count, _ = MosquittoACL.objects.filter(username=mqtt_username).delete()
+                    user_count, _ = MosquittoUser.objects.filter(username=mqtt_username).delete()
+                    super_count, _ = MosquittoSuperuser.objects.filter(username=mqtt_username).delete()
+                    print(f"Deleted MQTT auth for {mqtt_username}: {user_count} user, {acl_count} ACLs, {super_count} superuser")
                     
                     # Clear profile MQTT flags
                     profile.mqtt_password_set = False
@@ -710,11 +662,7 @@ def user_mqtt_info(request):
         # Check mosquitto database for actual credentials (this is the source of truth)
         if mqtt_username:
             try:
-                from django.db import connections
-                cursor = connections['mosquitto'].cursor()
-                cursor.execute("SELECT COUNT(*) FROM mosquitto_users WHERE username = %s", [mqtt_username])
-                has_password = cursor.fetchone()[0] > 0
-                cursor.close()
+                has_password = MosquittoUser.objects.filter(username=mqtt_username).exists()
             except Exception as e:
                 print(f"Error checking MQTT user: {e}")
                 import traceback
@@ -778,22 +726,9 @@ def delete_hosted_cluster(request):
         except UserProfile.DoesNotExist:
             return Response({'error': 'User profile not found'}, status=404)
         
-        from django.db import connections
-        cursor = connections['mosquitto'].cursor()
-        
-        # Delete all ACLs for this user
-        cursor.execute("DELETE FROM mosquitto_acls WHERE username = %s", [mqtt_username])
-        acl_deleted = cursor.rowcount
-        
-        # Delete user credentials
-        cursor.execute("DELETE FROM mosquitto_users WHERE username = %s", [mqtt_username])
-        user_deleted = cursor.rowcount
-        
-        # Delete from superusers if exists
-        cursor.execute("DELETE FROM mosquitto_superusers WHERE username = %s", [mqtt_username])
-        super_deleted = cursor.rowcount
-        
-        cursor.execute("COMMIT")
+        acl_deleted, _ = MosquittoACL.objects.filter(username=mqtt_username).delete()
+        user_deleted, _ = MosquittoUser.objects.filter(username=mqtt_username).delete()
+        super_deleted, _ = MosquittoSuperuser.objects.filter(username=mqtt_username).delete()
         
         # Clear profile MQTT flags
         profile.mqtt_password_set = False

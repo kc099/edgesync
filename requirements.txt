@@ -4,7 +4,7 @@ python-dotenv==1.0.1
 
 # Django REST Framework
 djangorestframework==3.15.2
-djangorestframework-simplejwt==5.4.1
+djangorestframework-simplejwt==5.4.0
 drf-spectacular==0.28.0
 
 # Django Extensions
@@ -17,9 +17,6 @@ channels==4.2.0
 channels-redis==4.2.1
 daphne==4.1.2
 
-# Database
-PyMySQL==1.1.1
-
 # MQTT
 paho-mqtt==2.1.0
 
@@ -29,3 +26,4 @@ cryptography==44.0.0
 # Utilities
 websockets==14.1
 google-auth==2.37.0
+requests==2.32.3

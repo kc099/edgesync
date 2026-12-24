@@ -13,11 +13,7 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 from pathlib import Path
 import os
 from dotenv import load_dotenv
-import pymysql
 from datetime import timedelta
-
-# Use PyMySQL as MySQL adapter
-pymysql.install_as_MySQLdb()
 
 # Load environment variables from .env file
 load_dotenv()
@@ -103,32 +99,19 @@ WSGI_APPLICATION = "edgesync.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/5.1/ref/settings/#databases
 
+# One SQLite database for everything, including the MQTT auth tables that
+# mosquitto-go-auth reads (mosquitto_users, mosquitto_acls, mosquitto_superusers).
+# WAL lets the broker read while Django writes; timeout waits out short locks.
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
-    },
-    "mosquitto": {
-        "ENGINE": "django.db.backends.mysql",
-        "NAME": os.getenv('MOSQUITTO_DB_NAME'),
-        "USER": os.getenv('MOSQUITTO_DB_USER'),
-        "PASSWORD": os.getenv('MOSQUITTO_DB_PASSWORD'),
-        "HOST": os.getenv('MOSQUITTO_DB_HOST'),
-        "PORT": os.getenv('MOSQUITTO_DB_PORT', '3306'),
+        "NAME": os.getenv("SQLITE_PATH", BASE_DIR / "db.sqlite3"),
         "OPTIONS": {
-            "charset": "utf8mb4",
+            "timeout": 20,
+            "init_command": "PRAGMA journal_mode=WAL;",
         },
-    }
+    },
 }
-
-# Validate required database environment variables
-if not all([
-    os.getenv('MOSQUITTO_DB_NAME'),
-    os.getenv('MOSQUITTO_DB_USER'),
-    os.getenv('MOSQUITTO_DB_PASSWORD'),
-    os.getenv('MOSQUITTO_DB_HOST'),
-]):
-    raise ValueError("MOSQUITTO database credentials are missing from .env file")
 
 # drf-spectacular settings for Swagger/OpenAPI documentation
 SPECTACULAR_SETTINGS = {
@@ -198,7 +181,7 @@ SPECTACULAR_SETTINGS = {
 }
 
 # Database routing
-DATABASE_ROUTERS = ['edgesync.db_router.DatabaseRouter']
+
 
 
 # Password validation

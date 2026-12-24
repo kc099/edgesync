@@ -1,13 +1,18 @@
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+import base64
+import hashlib
 import json
+import os
 import uuid
 import secrets
 
 
 # ---------------------------------------------------------------------------
-# Mosquitto MQTT Authentication Models (stored in mosquitto MySQL database)
+# Mosquitto MQTT Authentication Models
+# Stored in the default SQLite DB. mosquitto-go-auth reads these tables
+# directly (see mosquitto_server.conf), so keep table/column names stable.
 # ---------------------------------------------------------------------------
 
 class MosquittoUser(models.Model):
@@ -15,13 +20,23 @@ class MosquittoUser(models.Model):
     
     username = models.CharField(max_length=100, unique=True)
     password = models.TextField(help_text="PBKDF2 hashed password")
-    user = models.ForeignKey(User, on_delete=models.CASCADE, null=True, blank=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, null=True, blank=True, related_name='mosquitto_users')
     
     class Meta:
         db_table = 'mosquitto_users'
     
     def __str__(self):
         return self.username
+
+    @classmethod
+    def create_pbkdf2_password(cls, password):
+        """PBKDF2-SHA512 hash in the format mosquitto-go-auth's pbkdf2 hasher expects"""
+        salt = os.urandom(16)
+        iterations = 100000
+        hash_obj = hashlib.pbkdf2_hmac('sha512', password.encode(), salt, iterations)
+        salt_b64 = base64.b64encode(salt).decode()
+        hash_b64 = base64.b64encode(hash_obj).decode()
+        return f"PBKDF2$sha512${iterations}${salt_b64}${hash_b64}"
 
 
 class MosquittoACL(models.Model):
@@ -69,7 +84,7 @@ class UserACL(models.Model):
         (4, 'Subscribe'),
     ]
     
-    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='mqtt_acls')
     topic_pattern = models.TextField(help_text="MQTT topic pattern (e.g., iot/tenant_001/+/+)")
     access_type = models.IntegerField(choices=ACCESS_CHOICES)
     created_at = models.DateTimeField(default=timezone.now)
