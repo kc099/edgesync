@@ -60,6 +60,7 @@ INSTALLED_APPS = [
     "user",
     "sensors",
     "flows",
+    "metaracing",
     "allauth",
     "allauth.account",
     "allauth.socialaccount",
@@ -170,6 +171,10 @@ SPECTACULAR_SETTINGS = {
         {
             'name': 'Flows',
             'description': 'Visual flow diagram creation and execution'
+        },
+        {
+            'name': 'MetaRacing',
+            'description': 'metaracing.in players, rig check-ins and venue staff'
         },
     ],
     'AUTHENTICATION_WHITELIST': [

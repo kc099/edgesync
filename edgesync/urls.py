@@ -35,6 +35,7 @@ urlpatterns = [
     path('accounts/', include('allauth.urls')),
     path('api/', include('user.urls')),  # Add user authentication APIs
     path('api/', include('flows.urls')),  # Add flows APIs
+    path('api/metaracing/', include('metaracing.urls')),  # metaracing.in
     path('', include('sensors.urls')),  # Include sensors URLs at root level
     
     # API Documentation URLs (Swagger/OpenAPI)
