@@ -135,9 +135,13 @@ def status_for(player=None, now: datetime | None = None) -> dict:
         "next_slot": nxt.as_dict() if nxt else None,
     }
     if player is not None:
-        data["checked_in"] = bool(
-            slot and PlaySession.objects.filter(player=player, slot_date=slot.date, slot_start=slot.start).exists()
+        session = (
+            PlaySession.objects.select_related("rig").filter(player=player, slot_date=slot.date, slot_start=slot.start).first()
+            if slot
+            else None
         )
+        data["checked_in"] = session is not None
+        data["rig"] = {"code": session.rig.code, "name": session.rig.name} if session and session.rig else None
     return data
 
 

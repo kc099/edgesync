@@ -156,6 +156,7 @@ class MetaRacingAPITests(TestCase):
         self.assertFalse(r2.json()["session_created"])
         session = PlaySession.objects.get()
         self.assertEqual(session.source, "rig")
+        self.assertEqual(session.rig, self.rig)  # first rig to report claims the session
         self.assertEqual([g.game for g in session.games.all()], ["Assetto Corsa", "F1 24"])
         with at(*MON, 22):
             self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", body, format="json").status_code, 409)
@@ -224,6 +225,7 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual((row["slot_start"], row["slot_end"], row["recorded_by"]), ("16:00", "17:00", "desk"))
         self.assertEqual([g["game"] for g in row["games"]], ["F1 24", "Dirt Rally"])
         self.assertEqual(row["player"]["phone"], "9876543210")  # staff see full details
+        self.assertEqual(row["rig"], {"code": "rig-1", "name": "Rig 1"})
 
         players = self.client.get(f"{BASE}/staff/players/?q=asha").json()
         self.assertEqual(players["results"][0]["session_count"], 1)
@@ -234,6 +236,52 @@ class MetaRacingAPITests(TestCase):
         with at(*MON, 23):
             closed = self.client.post(f"{BASE}/staff/sessions/", {"identifier": "9876543210"}, format="json")
         self.assertEqual(closed.status_code, 409)
+
+    def test_session_rig_shows_in_player_history(self):
+        rig2 = Rig(code="rig-2", name="Rig 2")
+        rig2.set_new_key()
+        rig2.save()
+        with at(*MON, 10, 5):
+            token = self.register().json()["token"]
+            self.as_staff()
+            r = self.client.post(f"{BASE}/staff/sessions/", {"identifier": "9876543210", "rig": "rig-2"}, format="json")
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertEqual(Game.objects.count(), 0)  # a rig alone assigns the session, logs no game
+            sid = r.json()["id"]
+            moved = self.client.patch(f"{BASE}/staff/sessions/{sid}/", {"rig": "rig-1"}, format="json")
+            self.assertEqual(moved.status_code, 200, moved.content)
+            self.assertEqual(moved.json()["rig"]["code"], "rig-1")
+            self.assertEqual(self.client.patch(f"{BASE}/staff/sessions/{sid}/", {"rig": "nope"}, format="json").status_code, 400)
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+            me = self.client.get(f"{BASE}/players/me/").json()
+        self.assertEqual(me["sessions"][0]["rig"], {"code": "rig-1", "name": "Rig 1"})
+        self.assertEqual(me["status"]["rig"], {"code": "rig-1", "name": "Rig 1"})
+        self.assertTrue(me["status"]["checked_in"])
+
+    def test_staff_adds_and_deletes_rigs(self):
+        self.assertEqual(self.client.post(f"{BASE}/staff/rigs/", {"name": "Rig X"}, format="json").status_code, 401)
+        self.as_staff()
+        r = self.client.post(f"{BASE}/staff/rigs/", {"name": "Cockpit Two"}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        new = r.json()
+        self.assertEqual(new["rig"]["code"], "rig-2")  # rig-1 is taken
+        self.assertTrue(new["key"].startswith("mr_rig_"))
+        self.assertEqual(self.client.post(f"{BASE}/staff/rigs/", {"name": "Dup", "code": "rig-1"}, format="json").status_code, 400)
+
+        # the issued key works for the rig API
+        self.register()
+        self.client.credentials(HTTP_X_RIG_KEY=new["key"])
+        with at(*MON, 12):
+            self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9876543210"}, format="json").status_code, 201)
+
+        self.as_staff()
+        rotated = self.client.post(f"{BASE}/staff/rigs/{new['rig']['id']}/rotate-key/").json()
+        self.assertNotEqual(rotated["key"], new["key"])
+        self.assertEqual(self.client.delete(f"{BASE}/staff/rigs/{new['rig']['id']}/").status_code, 204)
+        self.assertEqual(self.client.delete(f"{BASE}/staff/rigs/{new['rig']['id']}/").status_code, 404)
+        session = PlaySession.objects.get()  # history survives, without the rig
+        self.assertIsNone(session.rig)
+        self.assertEqual([r["code"] for r in self.client.get(f"{BASE}/staff/rigs/").json()], ["rig-1"])
 
     def test_staff_edits_schedule(self):
         self.as_staff()

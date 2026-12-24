@@ -103,7 +103,7 @@ def _local_day_bounds(day):
 
 
 def _sessions_for(player):
-    return player.sessions.prefetch_related(Prefetch("games", queryset=Game.objects.select_related("rig")))
+    return player.sessions.select_related("rig").prefetch_related(Prefetch("games", queryset=Game.objects.select_related("rig")))
 
 
 def _player_payload(player):
@@ -220,6 +220,9 @@ def rig_checkin(request):
         session, created = check_in(data["player"], source=PlaySession.SOURCE_RIG)
     except VenueClosed:
         return CLOSED
+    if session.rig_id is None:
+        session.rig = rig
+        session.save(update_fields=["rig"])
     game = _add_game(session, data, source=Game.SOURCE_RIG, rig=rig) or Game.objects.create(
         session=session, rig=rig, source=Game.SOURCE_RIG
     )
@@ -317,7 +320,7 @@ def staff_player_detail(request, player_id):
     request=s.StaffCheckinSerializer,
     parameters=[
         _q("player", "Player id"),
-        _q("rig", "Rig code (sessions with a game on that rig)"),
+        _q("rig", "Rig code (sessions on that rig or with a game on it)"),
         _q("source", "player, rig or staff"),
         _q("date_from", "YYYY-MM-DD (slot date)"),
         _q("date_to", "YYYY-MM-DD (slot date)"),
@@ -339,24 +342,32 @@ def staff_sessions(request):
             )
         except VenueClosed:
             return CLOSED
+        changed = []
         if not created and data.get("notes"):
             session.notes = (session.notes + "\n" + data["notes"]).strip()
-            session.save(update_fields=["notes"])
-        _add_game(session, data, source=Game.SOURCE_STAFF, rig=data.get("rig"), staff=staff)
-        session = PlaySession.objects.select_related("player", "recorded_by").prefetch_related("games__rig").get(pk=session.pk)
+            changed.append("notes")
+        if data.get("rig"):
+            session.rig = data["rig"]
+            changed.append("rig")
+        if changed:
+            session.save(update_fields=changed)
+        # a rig on its own only assigns the session; a game name logs a game too
+        if data.get("game") or data.get("track"):
+            _add_game(session, data, source=Game.SOURCE_STAFF, rig=data.get("rig"), staff=staff)
+        session = PlaySession.objects.select_related("player", "recorded_by", "rig").prefetch_related("games__rig").get(pk=session.pk)
         return Response(
             {"session_created": created, **s.StaffPlaySessionSerializer(session).data},
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
-    qs = PlaySession.objects.select_related("player", "recorded_by").prefetch_related(
+    qs = PlaySession.objects.select_related("player", "recorded_by", "rig").prefetch_related(
         Prefetch("games", queryset=Game.objects.select_related("rig"))
     )
     params = request.query_params
     if params.get("player"):
         qs = qs.filter(player_id=params["player"])
     if params.get("rig"):
-        qs = qs.filter(games__rig__code=params["rig"])
+        qs = qs.filter(Q(rig__code=params["rig"]) | Q(games__rig__code=params["rig"]))
     if params.get("source") in dict(PlaySession.SOURCE_CHOICES):
         qs = qs.filter(source=params["source"])
     date_from = _parse_date(params.get("date_from"), "date_from")
@@ -384,19 +395,65 @@ def staff_sessions(request):
     )
 
 
-@mr_view(["DELETE"], summary="Delete a session (and its games), e.g. a mistaken check-in")
+@mr_view(
+    ["PATCH", "DELETE"],
+    request=s.SessionUpdateSerializer,
+    summary="PATCH: assign or change the session's rig ({rig: code|null}). DELETE: remove a mistaken session.",
+)
 def staff_session_detail(request, session_id):
     staff_from_request(request)
-    deleted, _ = PlaySession.objects.filter(pk=session_id).delete()
-    if not deleted:
+    session = PlaySession.objects.filter(pk=session_id).first()
+    if not session:
         return Response({"detail": "Session not found"}, status=status.HTTP_404_NOT_FOUND)
+    if request.method == "DELETE":
+        session.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+    ser = s.SessionUpdateSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    session.rig = ser.validated_data["rig"]
+    session.save(update_fields=["rig"])
+    session = PlaySession.objects.select_related("player", "recorded_by", "rig").prefetch_related("games__rig").get(pk=session.pk)
+    return Response(s.StaffPlaySessionSerializer(session).data)
+
+
+def _next_rig_code():
+    n = 1
+    while Rig.objects.filter(code=f"rig-{n}").exists():
+        n += 1
+    return f"rig-{n}"
+
+
+@mr_view(["GET", "POST"], request=s.RigCreateSerializer, summary="GET: list rigs. POST: add a rig; the response holds its API key, shown only once.")
+def staff_rigs(request):
+    staff_from_request(request)
+    if request.method == "POST":
+        ser = s.RigCreateSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        rig = Rig(name=ser.validated_data["name"], code=ser.validated_data.get("code") or _next_rig_code())
+        key = rig.set_new_key()
+        rig.save()
+        return Response({"rig": s.RigSerializer(rig).data, "key": key}, status=status.HTTP_201_CREATED)
+    return Response(s.RigSerializer(Rig.objects.all(), many=True).data)
+
+
+@mr_view(["DELETE"], summary="Delete a rig. Past sessions and games keep their history, without the rig name.")
+def staff_rig_detail(request, rig_id):
+    staff_from_request(request)
+    deleted, _ = Rig.objects.filter(pk=rig_id).delete()
+    if not deleted:
+        return Response({"detail": "Rig not found"}, status=status.HTTP_404_NOT_FOUND)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-@mr_view(["GET"], summary="Registered rigs")
-def staff_rigs(request):
+@mr_view(["POST"], summary="Issue a new API key for a rig (the old one stops working)")
+def staff_rig_rotate_key(request, rig_id):
     staff_from_request(request)
-    return Response(s.RigSerializer(Rig.objects.all(), many=True).data)
+    rig = Rig.objects.filter(pk=rig_id).first()
+    if not rig:
+        return Response({"detail": "Rig not found"}, status=status.HTTP_404_NOT_FOUND)
+    key = rig.set_new_key()
+    rig.save(update_fields=["key_hash"])
+    return Response({"rig": s.RigSerializer(rig).data, "key": key})
 
 
 # --------------------------------------------------------- staff schedule

@@ -106,6 +106,9 @@ class PlaySession(models.Model):
     slot_date = models.DateField()
     slot_start = models.TimeField()
     slot_end = models.TimeField()
+    # The rig the player is on for this slot. Set by the desk at check-in or
+    # later, or by the first game a rig reports. Games keep their own rig too.
+    rig = models.ForeignKey(Rig, on_delete=models.SET_NULL, null=True, blank=True, related_name="sessions")
     checked_in_at = models.DateTimeField(default=timezone.now)
     source = models.CharField(max_length=10, choices=SOURCE_CHOICES)
     recorded_by = models.ForeignKey(

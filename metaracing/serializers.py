@@ -131,6 +131,20 @@ class RigSerializer(serializers.ModelSerializer):
         fields = ["id", "code", "name", "is_active", "last_seen_at"]
 
 
+class RigCreateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=100, trim_whitespace=True)
+    code = serializers.SlugField(max_length=50, required=False, allow_blank=True)
+
+    def validate_code(self, value):
+        if value and Rig.objects.filter(code=value).exists():
+            raise serializers.ValidationError("A rig with this code already exists")
+        return value
+
+
+class SessionUpdateSerializer(serializers.Serializer):
+    rig = serializers.SlugRelatedField(slug_field="code", queryset=Rig.objects.all(), allow_null=True)
+
+
 class GameSerializer(serializers.ModelSerializer):
     rig = serializers.SerializerMethodField()
 
@@ -145,11 +159,15 @@ class GameSerializer(serializers.ModelSerializer):
 class PlaySessionSerializer(serializers.ModelSerializer):
     slot_start = serializers.TimeField(format=HHMM)
     slot_end = serializers.TimeField(format=HHMM)
+    rig = serializers.SerializerMethodField()
     games = GameSerializer(many=True, read_only=True)
 
     class Meta:
         model = PlaySession
-        fields = ["id", "slot_date", "slot_start", "slot_end", "checked_in_at", "source", "games"]
+        fields = ["id", "slot_date", "slot_start", "slot_end", "rig", "checked_in_at", "source", "games"]
+
+    def get_rig(self, obj):
+        return {"code": obj.rig.code, "name": obj.rig.name} if obj.rig else None
 
 
 class StaffPlaySessionSerializer(PlaySessionSerializer):
