@@ -149,7 +149,7 @@ class VenueClosed(Exception):
     pass
 
 
-def check_in(player, *, source, staff=None, now: datetime | None = None, notes: str = ""):
+def check_in(player, *, source, staff=None, now: datetime | None = None, notes: str = "", duration_minutes: int | None = None):
     """Count a session for the current slot. Returns (session, created).
 
     Idempotent: a second call in the same slot returns the existing session.
@@ -168,6 +168,7 @@ def check_in(player, *, source, staff=None, now: datetime | None = None, notes: 
                 PlaySession.objects.create(
                     **lookup,
                     slot_end=slot.end,
+                    duration_minutes=duration_minutes,
                     checked_in_at=timezone.now(),
                     source=source,
                     recorded_by=staff,

@@ -17,14 +17,29 @@ from django.db import models
 from django.utils import timezone
 
 
+# Answers offered on the registration form (same wording as the old Google Form,
+# so imported responses and new registrations line up).
+PERSONA_CHOICES = [(v, v) for v in ("Gamer", "Gaming Streamer", "Racer", "Exploring Simulators")]
+BIRTH_YEARS_CHOICES = [(v, v) for v in ("1980-89", "1990-99", "2000-2009", "2010-19", "2020+")]
+GAME_OPTIONS = ["Simulator Racing", "RC Car", "VR", "Playstation"]
+DURATION_CHOICES = [(15, "15 min"), (20, "20 min"), (30, "30 min"), (60, "1 hr"), (90, "1.5 hr"), (120, "2 hr")]
+
+
 class Player(models.Model):
     """A person who registered on metaracing.in to play."""
 
     name = models.CharField(max_length=100)
     # Digits only, normalised to the last 10 digits (Indian mobile numbers).
     phone = models.CharField(max_length=15, unique=True)
-    # Stored lower-cased.
-    email = models.EmailField(max_length=254, unique=True)
+    # Optional. Stored lower-cased; unique when given (NULLs don't clash).
+    email = models.EmailField(max_length=254, unique=True, null=True, blank=True)
+    city = models.CharField(max_length=100, blank=True)
+    state = models.CharField(max_length=100, blank=True)
+    persona = models.CharField("who are you", max_length=30, blank=True, choices=PERSONA_CHOICES)
+    birth_years = models.CharField("DOB (year range)", max_length=10, blank=True, choices=BIRTH_YEARS_CHOICES)
+    games = models.JSONField(default=list, blank=True, help_text="Games they play, e.g. [\"Simulator Racing\", \"VR\"]")
+    heard_from = models.CharField("how they heard about us", max_length=100, blank=True)
+    whatsapp_updates = models.BooleanField("wants WhatsApp updates", null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -96,10 +111,12 @@ class PlaySession(models.Model):
     SOURCE_PLAYER = "player"
     SOURCE_RIG = "rig"
     SOURCE_STAFF = "staff"
+    SOURCE_IMPORT = "import"
     SOURCE_CHOICES = [
         (SOURCE_PLAYER, "Player logged in"),
         (SOURCE_RIG, "Reported by rig"),
         (SOURCE_STAFF, "Entered by staff"),
+        (SOURCE_IMPORT, "Imported from the Google Form"),
     ]
 
     player = models.ForeignKey(Player, on_delete=models.PROTECT, related_name="sessions")
@@ -109,6 +126,8 @@ class PlaySession(models.Model):
     # The rig the player is on for this slot. Set by the desk at check-in or
     # later, or by the first game a rig reports. Games keep their own rig too.
     rig = models.ForeignKey(Rig, on_delete=models.SET_NULL, null=True, blank=True, related_name="sessions")
+    # How long the player said they will play (the slot itself is 1 hour).
+    duration_minutes = models.PositiveSmallIntegerField(null=True, blank=True, choices=DURATION_CHOICES)
     checked_in_at = models.DateTimeField(default=timezone.now)
     source = models.CharField(max_length=10, choices=SOURCE_CHOICES)
     recorded_by = models.ForeignKey(

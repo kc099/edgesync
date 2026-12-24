@@ -1,7 +1,11 @@
+import tempfile
 from contextlib import contextmanager
-from datetime import datetime, time
+from datetime import date, datetime, time
+from io import StringIO
+from pathlib import Path
 from unittest import mock
 
+from django.core.management import call_command
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.test import TestCase
@@ -63,7 +67,20 @@ class MetaRacingAPITests(TestCase):
         self.rig.save()
 
     def register(self, **kw):
-        body = {"name": "Asha Rao", "phone": "+91 98765 43210", "email": "Asha@Example.com", **kw}
+        body = {
+            "name": "Asha Rao",
+            "phone": "+91 98765 43210",
+            "email": "Asha@Example.com",
+            "city": " vijayawada ",
+            "state": "Andhra Pradesh",
+            "persona": "Gamer",
+            "birth_years": "2000-2009",
+            "games": ["VR", "Simulator Racing", "VR"],
+            "heard_from": "Instagram",
+            "whatsapp_updates": True,
+            "duration_minutes": 30,
+            **kw,
+        }
         return self.client.post(f"{BASE}/players/", body, format="json")
 
     def login(self, identifier):
@@ -90,9 +107,25 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual(len(body["sessions"]), 1)
         p = Player.objects.get()
         self.assertEqual((p.phone, p.email), ("9876543210", "asha@example.com"))
+        self.assertEqual((p.city, p.persona, p.games, p.whatsapp_updates), ("Vijayawada", "Gamer", ["Simulator Racing", "VR"], True))
+        self.assertEqual(p.sessions.get().duration_minutes, 30)
+        self.assertNotIn("city", body["player"])  # profile answers are staff-only
+
+    def test_email_is_optional_and_form_answers_are_checked(self):
+        with at(*MON, 15):
+            r = self.register(email="")
+            self.assertEqual(r.status_code, 201, r.content)
+            self.assertIsNone(r.json()["player"]["email"])
+            r2 = self.register(phone="9123456789", email=None)
+            self.assertEqual(r2.status_code, 201, r2.content)  # two players without email don't clash
+        self.assertEqual(Player.objects.filter(email__isnull=True).count(), 2)
+        bad = self.register(phone="9000000001", email="", persona="Pilot", games=[], duration_minutes=45, city="")
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(set(bad.json()) >= {"persona", "games", "duration_minutes", "city"}, True, bad.json())
 
     def test_phone_and_email_are_each_unique(self):
-        self.register()
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register()
         self.assertIn("phone", self.register(email="other@example.com").json())
         self.assertIn("email", self.register(phone="9123456789", email="ASHA@example.com").json())
         self.assertEqual(Player.objects.count(), 1)
@@ -117,7 +150,8 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual(self.login("12345").status_code, 400)
         self.assertEqual(self.login("").status_code, 400)
         # old field names still accepted
-        self.register()
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register()
         self.assertEqual(self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210"}, format="json").status_code, 200)
 
     def test_me_and_checkin_button(self):
@@ -144,7 +178,8 @@ class MetaRacingAPITests(TestCase):
     # --- rigs
 
     def test_rig_games_join_the_slot_session(self):
-        self.register()
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register()
         body = {"phone": "9876543210", "game": "Assetto Corsa", "track": "Monza"}
         self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", body, format="json").status_code, 401)
         self.client.credentials(HTTP_X_RIG_KEY=self.rig_key)
@@ -163,7 +198,8 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9000000000"}, format="json").status_code, 400)
 
     def test_inactive_rig_rejected(self):
-        self.register()
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register()
         Rig.objects.filter(pk=self.rig.pk).update(is_active=False)
         self.client.credentials(HTTP_X_RIG_KEY=self.rig_key)
         self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9876543210"}, format="json").status_code, 401)
@@ -269,7 +305,8 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual(self.client.post(f"{BASE}/staff/rigs/", {"name": "Dup", "code": "rig-1"}, format="json").status_code, 400)
 
         # the issued key works for the rig API
-        self.register()
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register()
         self.client.credentials(HTTP_X_RIG_KEY=new["key"])
         with at(*MON, 12):
             self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9876543210"}, format="json").status_code, 201)
@@ -282,6 +319,62 @@ class MetaRacingAPITests(TestCase):
         session = PlaySession.objects.get()  # history survives, without the rig
         self.assertIsNone(session.rig)
         self.assertEqual([r["code"] for r in self.client.get(f"{BASE}/staff/rigs/").json()], ["rig-1"])
+
+    def test_import_google_form_responses(self):
+        header = [
+            "Timestamp", "Full name", "Mobile number", "City", "State", "Who are you?", "DOB (Year)",
+            "Date of your visit", "What games you are playing?", "What time you are booking?",
+            "Slot time that you are booking for?", "Is this your first time at MetaRacing?",
+            "How did you hear about us?", "Email Address",
+            "Are you interested to receive more updates via our Whatsapp group?",
+        ]
+        rows = [
+            ["11/22/2026 18:55:32", "Ravi K", "9876500001", "Vijayawada ", "Andhra Pradesh", "Gamer", "2000-2009",
+             "11/22/2026", "Simulator Racing, VR", "5:00 PM – 6:00 PM", "0.5hr", "Yes", "Instagram", "", "Yes"],
+            # same person again, birthday typed as the visit date, newer answers
+            ["11/25/2026 16:10:00", "Ravi Kumar", "+91 98765 00001", "Vijayawada", "Andhra Pradesh", "Racer", "2000-2009",
+             "08/25/2006", "Simulator Racing", "4:00 PM – 5:00 PM", "1hr", "No", "YouTube ", "", "No"],
+            # exact double submission
+            ["11/25/2026 16:11:00", "Ravi Kumar", "9876500001", "Vijayawada", "Andhra Pradesh", "Racer", "",
+             "11/25/2026", "Simulator Racing", "4:00 PM – 5:00 PM", "1hr", "No", "YouTube", "", ""],
+            ["11/26/2026 12:00:00", "Bad Number", "73053179", "Ongole", "Andhra Pradesh", "Gamer", "",
+             "11/26/2026", "VR", "1:00 PM – 2:00 PM", "1hr", "Yes", "Events", "", "Yes"],
+            # already registered on the website: keeps their details, gets empty ones filled
+            ["11/27/2026 19:00:00", "Asha From Form", "9876543210", "Guntur", "Andhra Pradesh", "Racer", "1990-99",
+             "11/27/2026", "RC Car", "7:00 PM – 8:00 PM", "2hr", "No", "Referral - Friend / Family", "", "Yes"],
+        ]
+        with at(*MON, 23):  # venue closed: registering counts no session
+            self.register(city="Vijayawada", birth_years="")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "responses.csv"
+            import csv
+            with path.open("w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows([header, *rows])
+            out = StringIO()
+            call_command("mr_import_registrations", str(path), "--dry-run", stdout=out)
+            self.assertIn("Dry run", out.getvalue())
+            self.assertEqual(Player.objects.count(), 1)
+            out = StringIO()
+            call_command("mr_import_registrations", str(path), stdout=out)
+            call_command("mr_import_registrations", str(path), stdout=StringIO())  # rerun adds nothing
+        text = out.getvalue()
+        self.assertIn("Players: 1 new, 1 already registered", text)
+        self.assertIn("Sessions: 3 new, 1 already there", text)
+        self.assertIn("row 5 (Bad Number)", text)
+
+        ravi = Player.objects.get(phone="9876500001")
+        self.assertEqual((ravi.name, ravi.persona, ravi.heard_from, ravi.whatsapp_updates), ("Ravi Kumar", "Racer", "YouTube", False))
+        self.assertIsNone(ravi.email)
+        self.assertEqual(ravi.created_at.astimezone(VENUE_TZ).date(), date(2026, 11, 22))
+        visits = list(ravi.sessions.order_by("slot_date").values_list("slot_date", "slot_start", "duration_minutes", "source"))
+        self.assertEqual(visits, [
+            (date(2026, 11, 22), time(17), 30, "import"),
+            (date(2026, 11, 25), time(16), 60, "import"),  # birthday replaced by the submission date
+        ])
+        asha = Player.objects.get(phone="9876543210")
+        self.assertEqual((asha.name, asha.city, asha.persona, asha.birth_years), ("Asha Rao", "Vijayawada", "Gamer", "1990-99"))
+        self.assertEqual(asha.sessions.filter(source="import").get().slot_start, time(19))
+        self.assertEqual(PlaySession.objects.count(), 3)  # registered while closed, so only the 3 imported visits
 
     def test_staff_edits_schedule(self):
         self.as_staff()

@@ -2,7 +2,7 @@
 MetaRacing API, mounted at /api/metaracing/.
 
 Three kinds of caller, each with its own credential:
-  - players: register with name/phone/email, log in with phone OR email
+  - players: register with name/phone (email optional), log in with phone OR email
   - rigs:    POST games with an X-Rig-Key header
   - staff:   the MetaRacing admin (StaffAccount, not Django admin)
 
@@ -118,10 +118,10 @@ def _plan_payload(plan):
     return {**plan, "slots": [slot.as_dict() for slot in plan["slots"]]}
 
 
-def _login_checkin(player):
+def _login_checkin(player, duration_minutes=None):
     """Count a session for the current slot when a player registers or logs in."""
     try:
-        session, created = check_in(player, source=PlaySession.SOURCE_PLAYER)
+        session, created = check_in(player, source=PlaySession.SOURCE_PLAYER, duration_minutes=duration_minutes)
     except VenueClosed:
         return {"status": "closed"}
     return {
@@ -149,18 +149,20 @@ def schedule_day(request):
 
 @mr_view(["POST"], throttles=[RegisterThrottle], request=s.PlayerRegisterSerializer)
 def player_register(request):
-    """Register to play (phone and email must both be unused). Counts a session if open now."""
+    """Register to play (phone, and email if given, must be unused). Counts a session if open now."""
     ser = s.PlayerRegisterSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
+    data = dict(ser.validated_data)
+    duration = data.pop("duration_minutes")
     try:
         with transaction.atomic():
-            player = Player.objects.create(**ser.validated_data)
+            player = Player.objects.create(**data)
     except IntegrityError:
         # Two requests raced past the uniqueness check.
         return Response(
             {"detail": "This phone number or email is already registered"}, status=status.HTTP_409_CONFLICT
         )
-    checkin = _login_checkin(player)
+    checkin = _login_checkin(player, duration)
     return Response(
         {"token": make_player_token(player), "checkin": checkin, **_player_payload(player)},
         status=status.HTTP_201_CREATED,
@@ -321,7 +323,7 @@ def staff_player_detail(request, player_id):
     parameters=[
         _q("player", "Player id"),
         _q("rig", "Rig code (sessions on that rig or with a game on it)"),
-        _q("source", "player, rig or staff"),
+        _q("source", "player, rig, staff or import"),
         _q("date_from", "YYYY-MM-DD (slot date)"),
         _q("date_to", "YYYY-MM-DD (slot date)"),
         _q("q", "Search player or game"),
@@ -349,6 +351,9 @@ def staff_sessions(request):
         if data.get("rig"):
             session.rig = data["rig"]
             changed.append("rig")
+        if data.get("duration_minutes"):
+            session.duration_minutes = data["duration_minutes"]
+            changed.append("duration_minutes")
         if changed:
             session.save(update_fields=changed)
         # a rig on its own only assigns the session; a game name logs a game too

@@ -2,7 +2,19 @@ import re
 
 from rest_framework import serializers
 
-from .models import DateOverride, Game, PlaySession, Player, Rig, ScheduleBreak, WeeklyHours
+from .models import (
+    BIRTH_YEARS_CHOICES,
+    DURATION_CHOICES,
+    GAME_OPTIONS,
+    PERSONA_CHOICES,
+    DateOverride,
+    Game,
+    PlaySession,
+    Player,
+    Rig,
+    ScheduleBreak,
+    WeeklyHours,
+)
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z .'-]{1,99}$")
 HHMM = "%H:%M"
@@ -28,17 +40,46 @@ def mask_phone(phone: str) -> str:
     return "••••••" + phone[-4:] if len(phone) >= 4 else "••••"
 
 
-def mask_email(email: str) -> str:
+def mask_email(email: str | None) -> str | None:
+    if not email:
+        return None
     local, _, domain = email.partition("@")
     return f"{local[:2]}{'•' * max(len(local) - 2, 3)}@{domain}"
 
 
 # ---------------------------------------------------------------- players
 
+def _clean_text(value: str) -> str:
+    return " ".join((value or "").split())
+
+
 class PlayerRegisterSerializer(serializers.Serializer):
+    """The registration form (same questions as the old Google Form; the visit
+    date and slot are taken from the server clock instead of being typed)."""
+
     name = serializers.CharField(max_length=100, trim_whitespace=True)
     phone = serializers.CharField(max_length=20)
-    email = serializers.EmailField(max_length=254)
+    email = serializers.EmailField(max_length=254, required=False, allow_blank=True, allow_null=True)
+    city = serializers.CharField(max_length=100)
+    state = serializers.CharField(max_length=100)
+    persona = serializers.ChoiceField(choices=PERSONA_CHOICES)
+    birth_years = serializers.ChoiceField(choices=BIRTH_YEARS_CHOICES, required=False, allow_blank=True, default="")
+    games = serializers.ListField(child=serializers.ChoiceField(choices=GAME_OPTIONS), min_length=1, max_length=len(GAME_OPTIONS))
+    heard_from = serializers.CharField(max_length=100)
+    whatsapp_updates = serializers.BooleanField()
+    duration_minutes = serializers.ChoiceField(choices=DURATION_CHOICES)
+
+    def validate_city(self, value):
+        return _clean_text(value).title()  # "guntur " -> "Guntur", same as imported rows
+
+    def validate_state(self, value):
+        return _clean_text(value)
+
+    def validate_heard_from(self, value):
+        return _clean_text(value)
+
+    def validate_games(self, value):
+        return [g for g in GAME_OPTIONS if g in value]  # dedupe, keep form order
 
     def validate_name(self, value):
         value = " ".join(value.split())
@@ -54,6 +95,8 @@ class PlayerRegisterSerializer(serializers.Serializer):
 
     def validate_email(self, value):
         email = normalize_email(value)
+        if not email:
+            return None
         if Player.objects.filter(email=email).exists():
             raise serializers.ValidationError("This email is already registered")
         return email
@@ -112,7 +155,10 @@ class PublicPlayerSerializer(serializers.ModelSerializer):
 class PlayerSerializer(serializers.ModelSerializer):
     class Meta:
         model = Player
-        fields = ["id", "name", "phone", "email", "created_at"]
+        fields = [
+            "id", "name", "phone", "email", "city", "state", "persona", "birth_years",
+            "games", "heard_from", "whatsapp_updates", "created_at",
+        ]
 
 
 class StaffPlayerSerializer(PlayerSerializer):
@@ -164,7 +210,7 @@ class PlaySessionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PlaySession
-        fields = ["id", "slot_date", "slot_start", "slot_end", "rig", "checked_in_at", "source", "games"]
+        fields = ["id", "slot_date", "slot_start", "slot_end", "duration_minutes", "rig", "checked_in_at", "source", "games"]
 
     def get_rig(self, obj):
         return {"code": obj.rig.code, "name": obj.rig.name} if obj.rig else None
@@ -206,6 +252,7 @@ class RigCheckinSerializer(serializers.Serializer):
 
 class StaffCheckinSerializer(RigCheckinSerializer):
     rig = serializers.SlugRelatedField(slug_field="code", queryset=Rig.objects.all(), required=False, allow_null=True)
+    duration_minutes = serializers.ChoiceField(choices=DURATION_CHOICES, required=False, allow_null=True)
     notes = serializers.CharField(required=False, allow_blank=True, default="", max_length=1000)
 
 
