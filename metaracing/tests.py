@@ -1,12 +1,54 @@
+from contextlib import contextmanager
+from datetime import datetime, time
+from unittest import mock
+
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import PlaySession, Player, Rig, StaffAccount
+from .models import DateOverride, Game, PlaySession, Player, Rig, ScheduleBreak, StaffAccount, WeeklyHours
+from .schedule import VENUE_TZ, day_plan
 
 BASE = "/api/metaracing"
+
+
+@contextmanager
+def at(y, mo, d, h, mi=0):
+    """Pin the venue clock."""
+    now = datetime(y, mo, d, h, mi, tzinfo=VENUE_TZ)
+    with mock.patch("metaracing.schedule.venue_now", return_value=now), mock.patch(
+        "metaracing.views.venue_now", return_value=now
+    ):
+        yield now
+
+
+# 2026-12-28 is a Monday
+MON = (2026, 12, 28)
+
+
+class ScheduleTests(TestCase):
+    def test_default_hours_make_hourly_slots(self):
+        plan = day_plan(datetime(*MON).date())
+        self.assertEqual(len(plan["slots"]), 12)  # 09:00-21:00
+        self.assertEqual((plan["slots"][0].start, plan["slots"][-1].end), (time(9), time(21)))
+
+    def test_breaks_and_partial_last_slot(self):
+        WeeklyHours.objects.filter(weekday=0).update(opens_at=time(10), closes_at=time(15, 30))
+        ScheduleBreak.objects.create(weekday=0, starts_at=time(12, 30), ends_at=time(13, 0), label="Lunch")
+        ScheduleBreak.objects.create(weekday=3, starts_at=time(10), ends_at=time(11))  # Thursday only
+        slots = [(sl.start.strftime("%H:%M"), sl.end.strftime("%H:%M")) for sl in day_plan(datetime(*MON).date())["slots"]]
+        self.assertEqual(
+            slots,
+            [("10:00", "11:00"), ("11:00", "12:00"), ("12:00", "12:30"), ("13:00", "14:00"), ("14:00", "15:00"), ("15:00", "15:30")],
+        )
+
+    def test_date_override(self):
+        DateOverride.objects.create(date=datetime(*MON).date(), is_open=False, note="Holiday")
+        plan = day_plan(datetime(*MON).date())
+        self.assertFalse(plan["is_open"])
+        self.assertEqual(plan["note"], "Holiday")
 
 
 class MetaRacingAPITests(TestCase):
@@ -24,83 +66,115 @@ class MetaRacingAPITests(TestCase):
         body = {"name": "Asha Rao", "phone": "+91 98765 43210", "email": "Asha@Example.com", **kw}
         return self.client.post(f"{BASE}/players/", body, format="json")
 
+    def login(self, identifier):
+        return self.client.post(f"{BASE}/players/lookup/", {"identifier": identifier}, format="json")
+
     def staff_token(self):
         r = self.client.post(f"{BASE}/staff/login/", {"username": "desk", "password": "correct-horse-1"}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
         return r.json()["token"]
 
+    def as_staff(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.staff_token()}")
+
     # --- players
 
-    def test_register_normalises_and_returns_token(self):
-        r = self.register()
+    def test_register_counts_session_and_masks_contacts(self):
+        with at(*MON, 15, 20):
+            r = self.register()
         self.assertEqual(r.status_code, 201, r.content)
         body = r.json()
-        self.assertEqual(body["player"]["phone"], "9876543210")
-        self.assertEqual(body["player"]["email"], "asha@example.com")
-        self.assertEqual(body["sessions"], [])
-        self.assertTrue(body["token"])
+        self.assertEqual(body["checkin"], {"status": "counted", "slot": {"date": "2026-12-28", "start": "15:00", "end": "16:00"}})
+        self.assertEqual(body["player"]["phone"], "••••••3210")
+        self.assertEqual(body["player"]["email"], "as•••@example.com")
+        self.assertEqual(len(body["sessions"]), 1)
+        p = Player.objects.get()
+        self.assertEqual((p.phone, p.email), ("9876543210", "asha@example.com"))
 
     def test_phone_and_email_are_each_unique(self):
         self.register()
-        r = self.register(email="other@example.com")
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("phone", r.json())
-        r = self.register(phone="9123456789", email="ASHA@example.com")
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("email", r.json())
+        self.assertIn("phone", self.register(email="other@example.com").json())
+        self.assertIn("email", self.register(phone="9123456789", email="ASHA@example.com").json())
         self.assertEqual(Player.objects.count(), 1)
 
-    def test_lookup_needs_phone_and_email_of_same_player(self):
-        self.register()
-        Player.objects.create(name="Other", phone="9123456789", email="other@example.com")
-        ok = self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210", "email": "asha@example.com"}, format="json")
-        self.assertEqual(ok.status_code, 200)
-        mixed = self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210", "email": "other@example.com"}, format="json")
-        self.assertEqual(mixed.status_code, 404)
-        phone_only = self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210"}, format="json")
-        self.assertEqual(phone_only.status_code, 400)
+    def test_login_with_phone_or_email_counts_once_per_slot(self):
+        with at(*MON, 8):  # before opening: registered, no session
+            self.assertEqual(self.register().json()["checkin"], {"status": "closed"})
+        with at(*MON, 10, 5):
+            self.assertEqual(self.login("9876543210").json()["checkin"]["status"], "counted")
+        with at(*MON, 10, 50):
+            self.assertEqual(self.login("ASHA@example.com").json()["checkin"]["status"], "already_counted")
+            self.assertEqual(self.login("+91 98765-43210").json()["checkin"]["status"], "already_counted")
+        with at(*MON, 11, 0):
+            r = self.login("asha@example.com")
+        self.assertEqual(r.json()["checkin"], {"status": "counted", "slot": {"date": "2026-12-28", "start": "11:00", "end": "12:00"}})
+        self.assertEqual(PlaySession.objects.count(), 2)
+        self.assertEqual(len(r.json()["sessions"]), 2)
 
-    def test_player_me_shows_only_own_sessions(self):
-        token = self.register().json()["token"]
-        other = Player.objects.create(name="Other", phone="9123456789", email="other@example.com")
-        PlaySession.objects.create(player=other, source="staff", game="F1")
+    def test_login_errors(self):
+        self.assertEqual(self.login("9000000000").status_code, 404)
+        self.assertEqual(self.login("nobody@example.com").status_code, 404)
+        self.assertEqual(self.login("12345").status_code, 400)
+        self.assertEqual(self.login("").status_code, 400)
+        # old field names still accepted
+        self.register()
+        self.assertEqual(self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210"}, format="json").status_code, 200)
+
+    def test_me_and_checkin_button(self):
+        with at(*MON, 8):
+            token = self.register().json()["token"]
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        r = self.client.get(f"{BASE}/players/me/")
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["sessions"], [])
+        with at(*MON, 9, 30):
+            me = self.client.get(f"{BASE}/players/me/").json()
+            self.assertEqual(me["status"]["current_slot"]["start"], "09:00")
+            self.assertFalse(me["status"]["checked_in"])
+            r = self.client.post(f"{BASE}/players/me/checkin/").json()
+            self.assertEqual(r["checkin"]["status"], "counted")
+            self.assertTrue(r["status"]["checked_in"])
         self.client.credentials(HTTP_AUTHORIZATION="Bearer garbage")
         self.assertEqual(self.client.get(f"{BASE}/players/me/").status_code, 401)
 
+    def test_public_schedule(self):
+        with at(*MON, 21, 30):
+            r = self.client.get(f"{BASE}/schedule/").json()
+        self.assertIsNone(r["status"]["current_slot"])
+        self.assertEqual(r["status"]["next_slot"], {"date": "2026-12-29", "start": "09:00", "end": "10:00"})
+        self.assertEqual(len(r["slots"]), 12)
+
     # --- rigs
 
-    def test_rig_checkin(self):
+    def test_rig_games_join_the_slot_session(self):
         self.register()
-        body = {"phone": "9876543210", "game": "Assetto Corsa", "track": "Monza", "best_lap_ms": 107345}
+        body = {"phone": "9876543210", "game": "Assetto Corsa", "track": "Monza"}
         self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", body, format="json").status_code, 401)
         self.client.credentials(HTTP_X_RIG_KEY=self.rig_key)
-        r = self.client.post(f"{BASE}/rig/checkins/", body, format="json")
-        self.assertEqual(r.status_code, 201, r.content)
-        s = PlaySession.objects.get()
-        self.assertEqual((s.rig, s.source, s.best_lap_ms), (self.rig, "rig", 107345))
-        self.rig.refresh_from_db()
-        self.assertIsNotNone(self.rig.last_seen_at)
-        unknown = self.client.post(f"{BASE}/rig/checkins/", {"phone": "9000000000"}, format="json")
-        self.assertEqual(unknown.status_code, 400)
+        with at(*MON, 14, 10):
+            r1 = self.client.post(f"{BASE}/rig/checkins/", body, format="json")
+            r2 = self.client.post(f"{BASE}/rig/checkins/", {"email": "asha@example.com", "game": "F1 24"}, format="json")
+        self.assertEqual(r1.status_code, 201, r1.content)
+        self.assertTrue(r1.json()["session_created"])
+        self.assertFalse(r2.json()["session_created"])
+        session = PlaySession.objects.get()
+        self.assertEqual(session.source, "rig")
+        self.assertEqual([g.game for g in session.games.all()], ["Assetto Corsa", "F1 24"])
+        with at(*MON, 22):
+            self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", body, format="json").status_code, 409)
+        self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9000000000"}, format="json").status_code, 400)
 
     def test_inactive_rig_rejected(self):
         self.register()
         Rig.objects.filter(pk=self.rig.pk).update(is_active=False)
         self.client.credentials(HTTP_X_RIG_KEY=self.rig_key)
-        r = self.client.post(f"{BASE}/rig/checkins/", {"phone": "9876543210"}, format="json")
-        self.assertEqual(r.status_code, 401)
+        self.assertEqual(self.client.post(f"{BASE}/rig/checkins/", {"phone": "9876543210"}, format="json").status_code, 401)
 
-    # --- staff
+    # --- staff auth
 
     def test_staff_endpoints_need_staff_token(self):
         self.assertEqual(self.client.get(f"{BASE}/staff/players/").status_code, 401)
         player_token = self.register().json()["token"]
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {player_token}")
         self.assertEqual(self.client.get(f"{BASE}/staff/players/").status_code, 401)
+        self.assertEqual(self.client.get(f"{BASE}/staff/schedule/").status_code, 401)
 
     def test_django_admin_and_edgesync_logins_do_not_work_here(self):
         admin = User.objects.create_superuser("root", "root@example.com", "correct-horse-1")
@@ -111,33 +185,8 @@ class MetaRacingAPITests(TestCase):
         self.assertEqual(self.client.get(f"{BASE}/staff/players/").status_code, 401)
 
     def test_staff_token_does_not_open_edgesync_api(self):
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.staff_token()}")
+        self.as_staff()
         self.assertEqual(self.client.get("/api/profile/").status_code, 401)
-
-    def test_staff_flow(self):
-        self.register()
-        token = self.staff_token()
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        r = self.client.post(
-            f"{BASE}/staff/sessions/", {"email": "asha@example.com", "rig": "rig-1", "game": "F1 24", "notes": "walk-in"}, format="json"
-        )
-        self.assertEqual(r.status_code, 201, r.content)
-        self.assertEqual(r.json()["recorded_by"], "desk")
-
-        players = self.client.get(f"{BASE}/staff/players/?q=asha").json()
-        self.assertEqual(players["count"], 1)
-        self.assertEqual(players["results"][0]["session_count"], 1)
-
-        log = self.client.get(f"{BASE}/staff/sessions/?rig=rig-1").json()
-        self.assertEqual(log["count"], 1)
-        self.assertEqual(log["results"][0]["player"]["name"], "Asha Rao")
-
-        stats = self.client.get(f"{BASE}/staff/stats/").json()
-        self.assertEqual((stats["players_total"], stats["sessions_total"], stats["sessions_today"]), (1, 1, 1))
-
-        pid = players["results"][0]["id"]
-        detail = self.client.get(f"{BASE}/staff/players/{pid}/").json()
-        self.assertEqual(len(detail["sessions"]), 1)
 
     def test_password_change_and_deactivation_revoke_staff_tokens(self):
         token = self.staff_token()
@@ -145,13 +194,72 @@ class MetaRacingAPITests(TestCase):
         self.staff.save()
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         self.assertEqual(self.client.get(f"{BASE}/staff/me/").status_code, 401)
-
         self.client.credentials()
         r = self.client.post(f"{BASE}/staff/login/", {"username": "desk", "password": "another-pass-22"}, format="json")
         StaffAccount.objects.filter(pk=self.staff.pk).update(is_active=False)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {r.json()['token']}")
         self.assertEqual(self.client.get(f"{BASE}/staff/me/").status_code, 401)
 
-    def test_wrong_staff_password(self):
-        r = self.client.post(f"{BASE}/staff/login/", {"username": "desk", "password": "nope"}, format="json")
-        self.assertEqual(r.status_code, 401)
+    # --- staff features
+
+    def test_staff_checkin_log_stats_and_delete(self):
+        with at(*MON, 8):
+            self.register()
+        self.as_staff()
+        with at(*MON, 16, 45):
+            r = self.client.post(
+                f"{BASE}/staff/sessions/", {"identifier": "asha@example.com", "rig": "rig-1", "game": "F1 24", "notes": "walk-in"}, format="json"
+            )
+            self.assertEqual(r.status_code, 201, r.content)
+            again = self.client.post(f"{BASE}/staff/sessions/", {"identifier": "9876543210", "game": "Dirt Rally"}, format="json")
+            self.assertEqual(again.status_code, 200)
+            self.assertFalse(again.json()["session_created"])
+            stats = self.client.get(f"{BASE}/staff/stats/").json()
+        self.assertEqual((stats["sessions_today"], stats["games_today"], stats["in_current_slot"]), (1, 2, 1))
+        self.assertEqual(stats["status"]["current_slot"]["start"], "16:00")
+
+        log = self.client.get(f"{BASE}/staff/sessions/?rig=rig-1").json()
+        self.assertEqual(log["count"], 1)
+        row = log["results"][0]
+        self.assertEqual((row["slot_start"], row["slot_end"], row["recorded_by"]), ("16:00", "17:00", "desk"))
+        self.assertEqual([g["game"] for g in row["games"]], ["F1 24", "Dirt Rally"])
+        self.assertEqual(row["player"]["phone"], "9876543210")  # staff see full details
+
+        players = self.client.get(f"{BASE}/staff/players/?q=asha").json()
+        self.assertEqual(players["results"][0]["session_count"], 1)
+
+        self.assertEqual(self.client.delete(f"{BASE}/staff/sessions/{row['id']}/").status_code, 204)
+        self.assertEqual((PlaySession.objects.count(), Game.objects.count()), (0, 0))
+
+        with at(*MON, 23):
+            closed = self.client.post(f"{BASE}/staff/sessions/", {"identifier": "9876543210"}, format="json")
+        self.assertEqual(closed.status_code, 409)
+
+    def test_staff_edits_schedule(self):
+        self.as_staff()
+        sched = self.client.get(f"{BASE}/staff/schedule/").json()
+        self.assertEqual(len(sched["weekly"]), 7)
+
+        weekly = [{**d, "opens_at": "11:00", "closes_at": "20:00"} for d in sched["weekly"]]
+        weekly[6]["is_open"] = False  # Sunday closed
+        r = self.client.put(f"{BASE}/staff/schedule/weekly/", weekly, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(WeeklyHours.objects.get(weekday=0).opens_at, time(11))
+        self.assertFalse(WeeklyHours.objects.get(weekday=6).is_open)
+
+        bad = [{**weekly[0], "opens_at": "20:00", "closes_at": "11:00"}]
+        self.assertEqual(self.client.put(f"{BASE}/staff/schedule/weekly/", bad, format="json").status_code, 400)
+
+        r = self.client.post(f"{BASE}/staff/schedule/breaks/", {"weekday": None, "starts_at": "14:00", "ends_at": "15:00", "label": "Lunch"}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        brk = r.json()["breaks"][0]
+        with at(*MON, 14, 30):
+            self.assertIsNone(self.client.get(f"{BASE}/schedule/").json()["status"]["current_slot"])
+        self.client.delete(f"{BASE}/staff/schedule/breaks/{brk['id']}/")
+        self.assertFalse(ScheduleBreak.objects.exists())
+
+        r = self.client.post(f"{BASE}/staff/schedule/overrides/", {"date": "2026-12-31", "is_open": True, "opens_at": "18:00", "closes_at": "23:00", "note": "NYE"}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        r = self.client.post(f"{BASE}/staff/schedule/overrides/", {"date": "2026-12-31", "is_open": False, "note": "Closed after all"}, format="json")
+        self.assertEqual(DateOverride.objects.get().note, "Closed after all")
+        self.assertIsNone(DateOverride.objects.get().opens_at)

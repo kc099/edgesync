@@ -10,6 +10,7 @@ Kept apart from EdgeSync's IoT models on purpose:
 
 import hashlib
 import secrets
+from datetime import time
 
 from django.contrib.auth.hashers import check_password, make_password
 from django.db import models
@@ -86,35 +87,118 @@ class StaffAccount(models.Model):
 
 
 class PlaySession(models.Model):
-    """One check-in / play log for a player."""
+    """One visit: a player checked in during one schedule slot.
 
+    Counted once per player per slot (unique constraint), however many times
+    the player logs in or a rig reports games during that slot.
+    """
+
+    SOURCE_PLAYER = "player"
     SOURCE_RIG = "rig"
     SOURCE_STAFF = "staff"
     SOURCE_CHOICES = [
+        (SOURCE_PLAYER, "Player logged in"),
         (SOURCE_RIG, "Reported by rig"),
         (SOURCE_STAFF, "Entered by staff"),
     ]
 
     player = models.ForeignKey(Player, on_delete=models.PROTECT, related_name="sessions")
-    rig = models.ForeignKey(Rig, on_delete=models.SET_NULL, null=True, blank=True, related_name="sessions")
-    game = models.CharField(max_length=100, blank=True)
-    track = models.CharField(max_length=100, blank=True)
-    started_at = models.DateTimeField(default=timezone.now)
-    ended_at = models.DateTimeField(null=True, blank=True)
-    best_lap_ms = models.PositiveIntegerField(null=True, blank=True)
-    notes = models.TextField(blank=True)
+    slot_date = models.DateField()
+    slot_start = models.TimeField()
+    slot_end = models.TimeField()
+    checked_in_at = models.DateTimeField(default=timezone.now)
     source = models.CharField(max_length=10, choices=SOURCE_CHOICES)
     recorded_by = models.ForeignKey(
-        StaffAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name="recorded_sessions"
+        "StaffAccount", on_delete=models.SET_NULL, null=True, blank=True, related_name="recorded_sessions"
     )
+    notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-started_at"]
+        ordering = ["-slot_date", "-slot_start"]
+        constraints = [
+            models.UniqueConstraint(fields=["player", "slot_date", "slot_start"], name="mr_one_session_per_slot"),
+        ]
         indexes = [
-            models.Index(fields=["player", "-started_at"]),
-            models.Index(fields=["-started_at"]),
+            models.Index(fields=["slot_date", "slot_start"], name="mr_session_slot_idx"),
         ]
 
     def __str__(self):
-        return f"{self.player.name} @ {self.started_at:%Y-%m-%d %H:%M}"
+        return f"{self.player.name} @ {self.slot_date} {self.slot_start:%H:%M}"
+
+
+class Game(models.Model):
+    """One game played inside a session (a session can have many)."""
+
+    SOURCE_RIG = "rig"
+    SOURCE_STAFF = "staff"
+    SOURCE_CHOICES = [(SOURCE_RIG, "Reported by rig"), (SOURCE_STAFF, "Entered by staff")]
+
+    session = models.ForeignKey(PlaySession, on_delete=models.CASCADE, related_name="games")
+    rig = models.ForeignKey(Rig, on_delete=models.SET_NULL, null=True, blank=True, related_name="games")
+    game = models.CharField(max_length=100, blank=True)
+    track = models.CharField(max_length=100, blank=True)
+    best_lap_ms = models.PositiveIntegerField(null=True, blank=True)  # not used by the UI yet
+    played_at = models.DateTimeField(default=timezone.now)
+    source = models.CharField(max_length=10, choices=SOURCE_CHOICES)
+    recorded_by = models.ForeignKey(
+        "StaffAccount", on_delete=models.SET_NULL, null=True, blank=True, related_name="recorded_games"
+    )
+
+    class Meta:
+        ordering = ["played_at"]
+
+    def __str__(self):
+        return f"{self.game or 'Game'} ({self.session})"
+
+
+# ------------------------------------------------------------- schedule
+
+WEEKDAYS = [(0, "Monday"), (1, "Tuesday"), (2, "Wednesday"), (3, "Thursday"), (4, "Friday"), (5, "Saturday"), (6, "Sunday")]
+
+
+class WeeklyHours(models.Model):
+    """Regular opening hours for one weekday. Slots are cut from these."""
+
+    weekday = models.PositiveSmallIntegerField(choices=WEEKDAYS, unique=True)
+    is_open = models.BooleanField(default=True)
+    opens_at = models.TimeField(default=time(9, 0))
+    closes_at = models.TimeField(default=time(21, 0))
+
+    class Meta:
+        ordering = ["weekday"]
+
+    def __str__(self):
+        return f"{self.get_weekday_display()}: {self.opens_at:%H:%M}-{self.closes_at:%H:%M}" if self.is_open else f"{self.get_weekday_display()}: closed"
+
+
+class ScheduleBreak(models.Model):
+    """A recurring break (no slots). weekday=None means every day."""
+
+    weekday = models.PositiveSmallIntegerField(choices=WEEKDAYS, null=True, blank=True)
+    starts_at = models.TimeField()
+    ends_at = models.TimeField()
+    label = models.CharField(max_length=50, blank=True)
+
+    class Meta:
+        ordering = ["weekday", "starts_at"]
+
+    def __str__(self):
+        day = self.get_weekday_display() if self.weekday is not None else "Every day"
+        return f"{day} {self.starts_at:%H:%M}-{self.ends_at:%H:%M} {self.label}".strip()
+
+
+class DateOverride(models.Model):
+    """Special hours or a closure for one date (holiday, event)."""
+
+    date = models.DateField(unique=True)
+    is_open = models.BooleanField(default=False)
+    opens_at = models.TimeField(null=True, blank=True)
+    closes_at = models.TimeField(null=True, blank=True)
+    note = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        ordering = ["date"]
+
+    def __str__(self):
+        return f"{self.date}: {'open' if self.is_open else 'closed'} {self.note}".strip()

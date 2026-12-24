@@ -2,16 +2,22 @@
 MetaRacing API, mounted at /api/metaracing/.
 
 Three kinds of caller, each with its own credential:
-  - players: register with name/phone/email, then read their own sessions
-  - rigs:    POST check-ins with an X-Rig-Key header
+  - players: register with name/phone/email, log in with phone OR email
+  - rigs:    POST games with an X-Rig-Key header
   - staff:   the MetaRacing admin (StaffAccount, not Django admin)
+
+Session vs game:
+  - a session is one visit: a player checked in during one 1-hour slot of
+    the schedule. It is counted once per player per slot, however many
+    times they log in or play during that slot.
+  - a game is one thing they played in that session (rig, game, track).
+    A session can have zero or many games.
 """
 
 from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Max, Q
+from django.db.models import Count, Max, Prefetch, Q
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -24,9 +30,8 @@ from rest_framework.throttling import AnonRateThrottle
 
 from . import serializers as s
 from .auth import MetaRacingAuthHeader, make_player_token, make_staff_token, player_from_request, rig_from_request, staff_from_request
-from .models import PlaySession, Player, Rig, StaffAccount
-
-VENUE_TZ = ZoneInfo("Asia/Kolkata")
+from .models import DateOverride, Game, PlaySession, Player, Rig, ScheduleBreak, StaffAccount, WeeklyHours
+from .schedule import VENUE_TZ, VenueClosed, check_in, day_plan, status_for, venue_now
 MAX_PAGE_SIZE = 100
 
 
@@ -97,19 +102,54 @@ def _local_day_bounds(day):
     return start, start + timedelta(days=1)
 
 
+def _sessions_for(player):
+    return player.sessions.prefetch_related(Prefetch("games", queryset=Game.objects.select_related("rig")))
+
+
 def _player_payload(player):
-    sessions = player.sessions.select_related("rig")[:MAX_PAGE_SIZE]
     return {
-        "player": s.PlayerSerializer(player).data,
-        "sessions": s.PlaySessionSerializer(sessions, many=True).data,
+        "player": s.PublicPlayerSerializer(player).data,
+        "sessions": s.PlaySessionSerializer(_sessions_for(player)[:MAX_PAGE_SIZE], many=True).data,
+        "status": status_for(player),
     }
+
+
+def _plan_payload(plan):
+    return {**plan, "slots": [slot.as_dict() for slot in plan["slots"]]}
+
+
+def _login_checkin(player):
+    """Count a session for the current slot when a player registers or logs in."""
+    try:
+        session, created = check_in(player, source=PlaySession.SOURCE_PLAYER)
+    except VenueClosed:
+        return {"status": "closed"}
+    return {
+        "status": "counted" if created else "already_counted",
+        "slot": {"date": session.slot_date.isoformat(), "start": f"{session.slot_start:%H:%M}", "end": f"{session.slot_end:%H:%M}"},
+    }
+
+
+CLOSED = Response(
+    {"detail": "The venue is closed right now, so there is no slot to log this in. Adjust the hours in the admin schedule."},
+    status=status.HTTP_409_CONFLICT,
+)
+
+
+# --------------------------------------------------------------- public
+
+@mr_view(["GET"], parameters=[_q("date", "YYYY-MM-DD, default today (venue time)")])
+def schedule_day(request):
+    """Opening hours and 1-hour slots for a day, plus what is open now."""
+    day = _parse_date(request.query_params.get("date"), "date") or venue_now().date()
+    return Response({**_plan_payload(day_plan(day)), "status": status_for()})
 
 
 # ---------------------------------------------------------------- players
 
 @mr_view(["POST"], throttles=[RegisterThrottle], request=s.PlayerRegisterSerializer)
 def player_register(request):
-    """Register to play. Phone and email must both be unused."""
+    """Register to play (phone and email must both be unused). Counts a session if open now."""
     ser = s.PlayerRegisterSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
     try:
@@ -120,50 +160,74 @@ def player_register(request):
         return Response(
             {"detail": "This phone number or email is already registered"}, status=status.HTTP_409_CONFLICT
         )
+    checkin = _login_checkin(player)
     return Response(
-        {"token": make_player_token(player), **_player_payload(player)}, status=status.HTTP_201_CREATED
+        {"token": make_player_token(player), "checkin": checkin, **_player_payload(player)},
+        status=status.HTTP_201_CREATED,
     )
 
 
 @mr_view(["POST"], throttles=[LookupThrottle], request=s.PlayerLookupSerializer)
 def player_lookup(request):
-    """Find your own record. Both phone and email must match the same player."""
+    """Log in with your phone number OR email. Counts a session if open now (once per slot)."""
     ser = s.PlayerLookupSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
-    player = Player.objects.filter(**ser.validated_data).first()
+    player = ser.validated_data["player"]
     if not player:
         return Response(
-            {"detail": "No player found with that phone and email together"}, status=status.HTTP_404_NOT_FOUND
+            {"detail": "No player found with that phone number or email. Register first."},
+            status=status.HTTP_404_NOT_FOUND,
         )
-    return Response({"token": make_player_token(player), **_player_payload(player)})
+    checkin = _login_checkin(player)
+    return Response({"token": make_player_token(player), "checkin": checkin, **_player_payload(player)})
 
 
-@mr_view(["GET"], summary="Your profile and play sessions (player token)")
+@mr_view(["GET"], summary="Your profile, sessions and current slot status (player token)")
 def player_me(request):
     return Response(_player_payload(player_from_request(request)))
 
 
+@mr_view(["POST"], summary="Check in for the current slot (player token). Safe to repeat.")
+def player_checkin(request):
+    player = player_from_request(request)
+    return Response({"checkin": _login_checkin(player), **_player_payload(player)})
+
+
 # ------------------------------------------------------------------- rigs
 
-@mr_view(["POST"], request=s.SessionWriteSerializer)
-def rig_checkin(request):
-    """A rig reports that a registered player played on it."""
-    rig = rig_from_request(request)
-    ser = s.SessionWriteSerializer(data=request.data)
-    ser.is_valid(raise_exception=True)
-    data = ser.validated_data
-    session = PlaySession.objects.create(
-        player=data["player"],
+def _add_game(session, data, *, source, rig=None, staff=None):
+    if not (data.get("game") or data.get("track") or rig):
+        return None
+    return Game.objects.create(
+        session=session,
         rig=rig,
         game=data.get("game", ""),
         track=data.get("track", ""),
-        started_at=data.get("started_at") or timezone.now(),
-        ended_at=data.get("ended_at"),
         best_lap_ms=data.get("best_lap_ms"),
-        source=PlaySession.SOURCE_RIG,
+        source=source,
+        recorded_by=staff,
+    )
+
+
+@mr_view(["POST"], request=s.RigCheckinSerializer)
+def rig_checkin(request):
+    """A rig reports a game. Joins the player's session for the current slot (creating it if needed)."""
+    rig = rig_from_request(request)
+    ser = s.RigCheckinSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    data = ser.validated_data
+    try:
+        session, created = check_in(data["player"], source=PlaySession.SOURCE_RIG)
+    except VenueClosed:
+        return CLOSED
+    game = _add_game(session, data, source=Game.SOURCE_RIG, rig=rig) or Game.objects.create(
+        session=session, rig=rig, source=Game.SOURCE_RIG
     )
     Rig.objects.filter(pk=rig.pk).update(last_seen_at=timezone.now())
-    return Response(s.PlaySessionSerializer(session).data, status=status.HTTP_201_CREATED)
+    return Response(
+        {"session_created": created, "session_id": session.id, "game": s.GameSerializer(game).data},
+        status=status.HTTP_201_CREATED,
+    )
 
 
 # ------------------------------------------------------------------ staff
@@ -199,16 +263,22 @@ def staff_me(request):
 @mr_view(["GET"], summary="Totals for the admin dashboard")
 def staff_stats(request):
     staff_from_request(request)
-    today_start, today_end = _local_day_bounds(timezone.now().astimezone(VENUE_TZ).date())
+    today = venue_now().date()
+    today_start, today_end = _local_day_bounds(today)
+    st = status_for()
+    slot = st["current_slot"]
     return Response(
         {
             "players_total": Player.objects.count(),
             "players_today": Player.objects.filter(created_at__gte=today_start, created_at__lt=today_end).count(),
             "sessions_total": PlaySession.objects.count(),
-            "sessions_today": PlaySession.objects.filter(
-                started_at__gte=today_start, started_at__lt=today_end
-            ).count(),
+            "sessions_today": PlaySession.objects.filter(slot_date=today).count(),
+            "games_today": Game.objects.filter(session__slot_date=today).count(),
+            "in_current_slot": (
+                PlaySession.objects.filter(slot_date=today, slot_start=slot["start"]).count() if slot else 0
+            ),
             "rigs_active": Rig.objects.filter(is_active=True).count(),
+            "status": st,
         }
     )
 
@@ -217,7 +287,7 @@ def staff_stats(request):
 def staff_players(request):
     """List players. ?q= searches name, phone and email."""
     staff_from_request(request)
-    qs = Player.objects.annotate(session_count=Count("sessions"), last_played_at=Max("sessions__started_at"))
+    qs = Player.objects.annotate(session_count=Count("sessions"), last_played_at=Max("sessions__checked_in_at"))
     q = request.query_params.get("q", "").strip()
     if q:
         qs = qs.filter(Q(name__icontains=q) | Q(phone__icontains=q) | Q(email__icontains=q))
@@ -233,7 +303,7 @@ def staff_player_detail(request, player_id):
     player = Player.objects.filter(pk=player_id).first()
     if not player:
         return Response({"detail": "Player not found"}, status=status.HTTP_404_NOT_FOUND)
-    sessions = player.sessions.select_related("rig", "recorded_by")
+    sessions = _sessions_for(player).select_related("recorded_by")
     return Response(
         {
             "player": s.PlayerSerializer(player).data,
@@ -244,62 +314,66 @@ def staff_player_detail(request, player_id):
 
 @mr_view(
     ["GET", "POST"],
-    request=s.StaffSessionWriteSerializer,
+    request=s.StaffCheckinSerializer,
     parameters=[
         _q("player", "Player id"),
-        _q("rig", "Rig code"),
-        _q("source", "rig or staff"),
-        _q("date_from", "YYYY-MM-DD (venue time)"),
-        _q("date_to", "YYYY-MM-DD (venue time)"),
+        _q("rig", "Rig code (sessions with a game on that rig)"),
+        _q("source", "player, rig or staff"),
+        _q("date_from", "YYYY-MM-DD (slot date)"),
+        _q("date_to", "YYYY-MM-DD (slot date)"),
         _q("q", "Search player or game"),
         *PAGE_PARAMS,
     ],
 )
 def staff_sessions(request):
-    """GET: play log with filters. POST: staff checks a player in by hand."""
+    """GET: sessions with their games. POST: check a player in for the current slot (and optionally log a game)."""
     staff = staff_from_request(request)
 
     if request.method == "POST":
-        ser = s.StaffSessionWriteSerializer(data=request.data)
+        ser = s.StaffCheckinSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         data = ser.validated_data
-        session = PlaySession.objects.create(
-            player=data["player"],
-            rig=data.get("rig"),
-            game=data.get("game", ""),
-            track=data.get("track", ""),
-            started_at=data.get("started_at") or timezone.now(),
-            ended_at=data.get("ended_at"),
-            best_lap_ms=data.get("best_lap_ms"),
-            notes=data.get("notes", ""),
-            source=PlaySession.SOURCE_STAFF,
-            recorded_by=staff,
+        try:
+            session, created = check_in(
+                data["player"], source=PlaySession.SOURCE_STAFF, staff=staff, notes=data.get("notes", "")
+            )
+        except VenueClosed:
+            return CLOSED
+        if not created and data.get("notes"):
+            session.notes = (session.notes + "\n" + data["notes"]).strip()
+            session.save(update_fields=["notes"])
+        _add_game(session, data, source=Game.SOURCE_STAFF, rig=data.get("rig"), staff=staff)
+        session = PlaySession.objects.select_related("player", "recorded_by").prefetch_related("games__rig").get(pk=session.pk)
+        return Response(
+            {"session_created": created, **s.StaffPlaySessionSerializer(session).data},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
-        return Response(s.StaffPlaySessionSerializer(session).data, status=status.HTTP_201_CREATED)
 
-    qs = PlaySession.objects.select_related("player", "rig", "recorded_by")
+    qs = PlaySession.objects.select_related("player", "recorded_by").prefetch_related(
+        Prefetch("games", queryset=Game.objects.select_related("rig"))
+    )
     params = request.query_params
     if params.get("player"):
         qs = qs.filter(player_id=params["player"])
     if params.get("rig"):
-        qs = qs.filter(rig__code=params["rig"])
-    if params.get("source") in (PlaySession.SOURCE_RIG, PlaySession.SOURCE_STAFF):
+        qs = qs.filter(games__rig__code=params["rig"])
+    if params.get("source") in dict(PlaySession.SOURCE_CHOICES):
         qs = qs.filter(source=params["source"])
     date_from = _parse_date(params.get("date_from"), "date_from")
     date_to = _parse_date(params.get("date_to"), "date_to")
     if date_from:
-        qs = qs.filter(started_at__gte=_local_day_bounds(date_from)[0])
+        qs = qs.filter(slot_date__gte=date_from)
     if date_to:
-        qs = qs.filter(started_at__lt=_local_day_bounds(date_to)[1])
+        qs = qs.filter(slot_date__lte=date_to)
     q = params.get("q", "").strip()
     if q:
         qs = qs.filter(
             Q(player__name__icontains=q)
             | Q(player__phone__icontains=q)
             | Q(player__email__icontains=q)
-            | Q(game__icontains=q)
+            | Q(games__game__icontains=q)
         )
-    total, rows, limit, offset = _page(request, qs.order_by("-started_at"))
+    total, rows, limit, offset = _page(request, qs.distinct().order_by("-slot_date", "-slot_start", "-checked_in_at"))
     return Response(
         {
             "count": total,
@@ -310,7 +384,82 @@ def staff_sessions(request):
     )
 
 
+@mr_view(["DELETE"], summary="Delete a session (and its games), e.g. a mistaken check-in")
+def staff_session_detail(request, session_id):
+    staff_from_request(request)
+    deleted, _ = PlaySession.objects.filter(pk=session_id).delete()
+    if not deleted:
+        return Response({"detail": "Session not found"}, status=status.HTTP_404_NOT_FOUND)
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 @mr_view(["GET"], summary="Registered rigs")
 def staff_rigs(request):
     staff_from_request(request)
     return Response(s.RigSerializer(Rig.objects.all(), many=True).data)
+
+
+# --------------------------------------------------------- staff schedule
+
+def _schedule_payload():
+    for day in range(7):  # make sure all 7 weekdays exist
+        WeeklyHours.objects.get_or_create(weekday=day)
+    today = venue_now().date()
+    return {
+        "slot_minutes": 60,
+        "timezone": str(VENUE_TZ),
+        "weekly": s.WeeklyHoursSerializer(WeeklyHours.objects.all(), many=True).data,
+        "breaks": s.ScheduleBreakSerializer(ScheduleBreak.objects.all(), many=True).data,
+        "overrides": s.DateOverrideSerializer(DateOverride.objects.filter(date__gte=today), many=True).data,
+        "today": _plan_payload(day_plan(today)),
+    }
+
+
+@mr_view(["GET"], summary="Opening hours, breaks, date overrides and today's slots")
+def staff_schedule(request):
+    staff_from_request(request)
+    return Response(_schedule_payload())
+
+
+@mr_view(["PUT"], request=s.WeeklyHoursSerializer(many=True), summary="Replace the weekly opening hours (7 rows)")
+def staff_schedule_weekly(request):
+    staff_from_request(request)
+    ser = s.WeeklyHoursSerializer(data=request.data, many=True)
+    ser.is_valid(raise_exception=True)
+    with transaction.atomic():
+        for row in ser.validated_data:
+            WeeklyHours.objects.update_or_create(weekday=row["weekday"], defaults=row)
+    return Response(_schedule_payload())
+
+
+@mr_view(["POST"], request=s.ScheduleBreakSerializer, summary="Add a break (weekday null = every day)")
+def staff_schedule_breaks(request):
+    staff_from_request(request)
+    ser = s.ScheduleBreakSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    ser.save()
+    return Response(_schedule_payload(), status=status.HTTP_201_CREATED)
+
+
+@mr_view(["DELETE"], summary="Remove a break")
+def staff_schedule_break_detail(request, break_id):
+    staff_from_request(request)
+    ScheduleBreak.objects.filter(pk=break_id).delete()
+    return Response(_schedule_payload())
+
+
+@mr_view(["POST"], request=s.DateOverrideSerializer, summary="Set special hours or a closure for a date (replaces any existing one)")
+def staff_schedule_overrides(request):
+    staff_from_request(request)
+    ser = s.DateOverrideSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    data = ser.validated_data
+    DateOverride.objects.update_or_create(date=data["date"], defaults=data)
+    return Response(_schedule_payload(), status=status.HTTP_201_CREATED)
+
+
+@mr_view(["DELETE"], summary="Remove a date override")
+def staff_schedule_override_detail(request, override_id):
+    staff_from_request(request)
+    DateOverride.objects.filter(pk=override_id).delete()
+    return Response(_schedule_payload())

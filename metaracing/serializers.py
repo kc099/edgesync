@@ -2,9 +2,10 @@ import re
 
 from rest_framework import serializers
 
-from .models import PlaySession, Player, Rig
+from .models import DateOverride, Game, PlaySession, Player, Rig, ScheduleBreak, WeeklyHours
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z .'-]{1,99}$")
+HHMM = "%H:%M"
 
 
 def normalize_phone(value: str) -> str:
@@ -22,6 +23,17 @@ def normalize_phone(value: str) -> str:
 def normalize_email(value: str) -> str:
     return (value or "").strip().lower()
 
+
+def mask_phone(phone: str) -> str:
+    return "••••••" + phone[-4:] if len(phone) >= 4 else "••••"
+
+
+def mask_email(email: str) -> str:
+    local, _, domain = email.partition("@")
+    return f"{local[:2]}{'•' * max(len(local) - 2, 3)}@{domain}"
+
+
+# ---------------------------------------------------------------- players
 
 class PlayerRegisterSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=100, trim_whitespace=True)
@@ -47,15 +59,54 @@ class PlayerRegisterSerializer(serializers.Serializer):
         return email
 
 
+def find_player(identifier: str):
+    """A phone number or an email -> Player (or None). Raises on bad input."""
+    identifier = (identifier or "").strip()
+    if not identifier:
+        raise serializers.ValidationError({"identifier": "Enter your mobile number or email"})
+    if "@" in identifier:
+        email = normalize_email(identifier)
+        try:
+            serializers.EmailField().run_validation(email)
+        except serializers.ValidationError:
+            raise serializers.ValidationError({"identifier": "Enter a valid email"})
+        return Player.objects.filter(email=email).first()
+    try:
+        phone = normalize_phone(identifier)
+    except serializers.ValidationError:
+        raise serializers.ValidationError({"identifier": "Enter a valid 10-digit mobile number or an email"})
+    return Player.objects.filter(phone=phone).first()
+
+
 class PlayerLookupSerializer(serializers.Serializer):
-    phone = serializers.CharField(max_length=20)
-    email = serializers.EmailField(max_length=254)
+    """Log in with ONE of: identifier (phone or email), phone, or email."""
 
-    def validate_phone(self, value):
-        return normalize_phone(value)
+    identifier = serializers.CharField(max_length=254, required=False, allow_blank=True)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
+    email = serializers.CharField(max_length=254, required=False, allow_blank=True)
 
-    def validate_email(self, value):
-        return normalize_email(value)
+    def validate(self, attrs):
+        value = attrs.get("identifier") or attrs.get("phone") or attrs.get("email") or ""
+        attrs["player"] = find_player(value)
+        return attrs
+
+
+class PublicPlayerSerializer(serializers.ModelSerializer):
+    """What a player sees about themselves: contact details are masked,
+    because logging in only needs one identifier."""
+
+    phone = serializers.SerializerMethodField()
+    email = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Player
+        fields = ["id", "name", "phone", "email", "created_at"]
+
+    def get_phone(self, obj):
+        return mask_phone(obj.phone)
+
+    def get_email(self, obj):
+        return mask_email(obj.email)
 
 
 class PlayerSerializer(serializers.ModelSerializer):
@@ -72,21 +123,33 @@ class StaffPlayerSerializer(PlayerSerializer):
         fields = PlayerSerializer.Meta.fields + ["session_count", "last_played_at"]
 
 
+# ------------------------------------------------------- sessions/games
+
 class RigSerializer(serializers.ModelSerializer):
     class Meta:
         model = Rig
         fields = ["id", "code", "name", "is_active", "last_seen_at"]
 
 
-class PlaySessionSerializer(serializers.ModelSerializer):
+class GameSerializer(serializers.ModelSerializer):
     rig = serializers.SerializerMethodField()
 
     class Meta:
-        model = PlaySession
-        fields = ["id", "rig", "game", "track", "started_at", "ended_at", "best_lap_ms", "source", "created_at"]
+        model = Game
+        fields = ["id", "rig", "game", "track", "played_at", "source"]
 
     def get_rig(self, obj):
         return {"code": obj.rig.code, "name": obj.rig.name} if obj.rig else None
+
+
+class PlaySessionSerializer(serializers.ModelSerializer):
+    slot_start = serializers.TimeField(format=HHMM)
+    slot_end = serializers.TimeField(format=HHMM)
+    games = GameSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = PlaySession
+        fields = ["id", "slot_date", "slot_start", "slot_end", "checked_in_at", "source", "games"]
 
 
 class StaffPlaySessionSerializer(PlaySessionSerializer):
@@ -104,38 +167,77 @@ class StaffPlaySessionSerializer(PlaySessionSerializer):
         return obj.recorded_by.username if obj.recorded_by else None
 
 
-class SessionWriteSerializer(serializers.Serializer):
-    """Fields shared by rig check-ins and staff check-ins."""
+class RigCheckinSerializer(serializers.Serializer):
+    """A rig reports a game. Identify the player by phone or email."""
 
+    identifier = serializers.CharField(max_length=254, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    email = serializers.EmailField(max_length=254, required=False, allow_blank=True)
+    email = serializers.CharField(max_length=254, required=False, allow_blank=True)
     game = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
     track = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
-    started_at = serializers.DateTimeField(required=False)
-    ended_at = serializers.DateTimeField(required=False, allow_null=True)
     best_lap_ms = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=24 * 3600 * 1000)
 
     def validate(self, attrs):
-        phone = attrs.get("phone") or ""
-        email = attrs.get("email") or ""
-        if not phone and not email:
-            raise serializers.ValidationError({"player": "Send the player's phone or email"})
-        player = None
-        if phone:
-            player = Player.objects.filter(phone=normalize_phone(phone)).first()
-        if player is None and email:
-            player = Player.objects.filter(email=normalize_email(email)).first()
+        value = attrs.get("identifier") or attrs.get("phone") or attrs.get("email") or ""
+        player = find_player(value)
         if player is None:
             raise serializers.ValidationError({"player": "No registered player with that phone or email"})
         attrs["player"] = player
-        started, ended = attrs.get("started_at"), attrs.get("ended_at")
-        if started and ended and ended < started:
-            raise serializers.ValidationError({"ended_at": "Must be after started_at"})
         return attrs
 
 
-class StaffSessionWriteSerializer(SessionWriteSerializer):
-    rig = serializers.SlugRelatedField(
-        slug_field="code", queryset=Rig.objects.all(), required=False, allow_null=True
-    )
+class StaffCheckinSerializer(RigCheckinSerializer):
+    rig = serializers.SlugRelatedField(slug_field="code", queryset=Rig.objects.all(), required=False, allow_null=True)
     notes = serializers.CharField(required=False, allow_blank=True, default="", max_length=1000)
+
+
+# --------------------------------------------------------------- schedule
+
+class WeeklyHoursSerializer(serializers.ModelSerializer):
+    opens_at = serializers.TimeField(format=HHMM)
+    closes_at = serializers.TimeField(format=HHMM)
+
+    class Meta:
+        model = WeeklyHours
+        fields = ["weekday", "is_open", "opens_at", "closes_at"]
+        extra_kwargs = {"weekday": {"validators": []}}  # PUT replaces all 7 rows
+
+    def validate(self, attrs):
+        if attrs.get("is_open", True) and attrs["closes_at"] <= attrs["opens_at"]:
+            raise serializers.ValidationError("Closing time must be after opening time")
+        return attrs
+
+
+class ScheduleBreakSerializer(serializers.ModelSerializer):
+    starts_at = serializers.TimeField(format=HHMM)
+    ends_at = serializers.TimeField(format=HHMM)
+
+    class Meta:
+        model = ScheduleBreak
+        fields = ["id", "weekday", "starts_at", "ends_at", "label"]
+
+    def validate(self, attrs):
+        if attrs["ends_at"] <= attrs["starts_at"]:
+            raise serializers.ValidationError("Break must end after it starts")
+        return attrs
+
+
+class DateOverrideSerializer(serializers.ModelSerializer):
+    opens_at = serializers.TimeField(format=HHMM, required=False, allow_null=True)
+    closes_at = serializers.TimeField(format=HHMM, required=False, allow_null=True)
+
+    class Meta:
+        model = DateOverride
+        fields = ["id", "date", "is_open", "opens_at", "closes_at", "note"]
+        extra_kwargs = {"date": {"validators": []}}  # POST upserts by date
+
+    def validate(self, attrs):
+        if attrs.get("is_open"):
+            o, c = attrs.get("opens_at"), attrs.get("closes_at")
+            if not o or not c:
+                raise serializers.ValidationError("Give opening and closing times for special hours")
+            if c <= o:
+                raise serializers.ValidationError("Closing time must be after opening time")
+        else:
+            attrs["opens_at"] = attrs["closes_at"] = None
+        return attrs
