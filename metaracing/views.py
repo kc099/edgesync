@@ -2,14 +2,16 @@
 MetaRacing API, mounted at /api/metaracing/.
 
 Three kinds of caller, each with its own credential:
-  - players: register with name/phone (email optional), log in with phone OR email
+  - players: register with name/phone (email optional), then use phone OR email to
+    log in (see your history; counts nothing) or to check in (counts a session,
+    no login needed)
   - rigs:    POST games with an X-Rig-Key header
   - staff:   the MetaRacing admin (StaffAccount, not Django admin)
 
 Session vs game:
   - a session is one visit: a player checked in during one 1-hour slot of
     the schedule. It is counted once per player per slot, however many
-    times they log in or play during that slot.
+    times they check in or play during that slot.
   - a game is one thing they played in that session (rig, game, track).
     A session can have zero or many games.
 """
@@ -45,6 +47,11 @@ class RegisterThrottle(AnonRateThrottle):
 class LookupThrottle(AnonRateThrottle):
     scope = "mr_lookup"
     rate = "20/min"
+
+
+class CheckinThrottle(AnonRateThrottle):
+    scope = "mr_checkin"
+    rate = "30/min"
 
 
 class StaffLoginThrottle(AnonRateThrottle):
@@ -118,8 +125,8 @@ def _plan_payload(plan):
     return {**plan, "slots": [slot.as_dict() for slot in plan["slots"]]}
 
 
-def _login_checkin(player, duration_minutes=None):
-    """Count a session for the current slot when a player registers or logs in."""
+def _register_checkin(player, duration_minutes):
+    """Count a session for the current slot when a player registers during opening hours."""
     try:
         session, created = check_in(player, source=PlaySession.SOURCE_PLAYER, duration_minutes=duration_minutes)
     except VenueClosed:
@@ -145,7 +152,20 @@ def schedule_day(request):
     return Response({**_plan_payload(day_plan(day)), "status": status_for()})
 
 
+@mr_view(["GET"])
+def public_rigs(request):
+    """Active rigs for the check-in form (code and name only)."""
+    return Response(list(Rig.objects.filter(is_active=True).order_by("name").values("code", "name")))
+
+
 # ---------------------------------------------------------------- players
+
+def _player_not_found():
+    return Response(
+        {"detail": "No player found with that phone number or email. Register first."},
+        status=status.HTTP_404_NOT_FOUND,
+    )
+
 
 @mr_view(["POST"], throttles=[RegisterThrottle], request=s.PlayerRegisterSerializer)
 def player_register(request):
@@ -162,7 +182,7 @@ def player_register(request):
         return Response(
             {"detail": "This phone number or email is already registered"}, status=status.HTTP_409_CONFLICT
         )
-    checkin = _login_checkin(player, duration)
+    checkin = _register_checkin(player, duration)
     return Response(
         {"token": make_player_token(player), "checkin": checkin, **_player_payload(player)},
         status=status.HTTP_201_CREATED,
@@ -171,17 +191,13 @@ def player_register(request):
 
 @mr_view(["POST"], throttles=[LookupThrottle], request=s.PlayerLookupSerializer)
 def player_lookup(request):
-    """Log in with your phone number OR email. Counts a session if open now (once per slot)."""
+    """Log in with your phone number OR email to see your history. Does not count a session."""
     ser = s.PlayerLookupSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
     player = ser.validated_data["player"]
     if not player:
-        return Response(
-            {"detail": "No player found with that phone number or email. Register first."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-    checkin = _login_checkin(player)
-    return Response({"token": make_player_token(player), "checkin": checkin, **_player_payload(player)})
+        return _player_not_found()
+    return Response({"token": make_player_token(player), **_player_payload(player)})
 
 
 @mr_view(["GET"], summary="Your profile, sessions and current slot status (player token)")
@@ -189,10 +205,39 @@ def player_me(request):
     return Response(_player_payload(player_from_request(request)))
 
 
-@mr_view(["POST"], summary="Check in for the current slot (player token). Safe to repeat.")
+@mr_view(["POST"], throttles=[CheckinThrottle], request=s.PlayerCheckinSerializer)
 def player_checkin(request):
-    player = player_from_request(request)
-    return Response({"checkin": _login_checkin(player), **_player_payload(player)})
+    """Check in for the current slot. No login: phone OR email, play time and rig.
+
+    Counted once per slot; checking in again in the same slot only updates the
+    play time and rig. Returns no token and no history.
+    """
+    ser = s.PlayerCheckinSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    data = ser.validated_data
+    player, rig, duration = data["player"], data["rig"], data["duration_minutes"]
+    if not player:
+        return _player_not_found()
+    try:
+        session, created = check_in(player, source=PlaySession.SOURCE_PLAYER, duration_minutes=duration)
+    except VenueClosed:
+        return Response(
+            {"detail": "We're closed right now, so you can't check in. No session was counted."},
+            status=status.HTTP_409_CONFLICT,
+        )
+    session.duration_minutes = duration
+    session.rig = rig
+    session.save(update_fields=["duration_minutes", "rig"])
+    return Response(
+        {
+            "status": "counted" if created else "already_counted",
+            "name": player.name,
+            "slot": {"date": session.slot_date.isoformat(), "start": f"{session.slot_start:%H:%M}", "end": f"{session.slot_end:%H:%M}"},
+            "duration_minutes": session.duration_minutes,
+            "rig": {"code": rig.code, "name": rig.name},
+        },
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
 
 
 # ------------------------------------------------------------------- rigs

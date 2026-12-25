@@ -134,6 +134,16 @@ class PlayerLookupSerializer(serializers.Serializer):
         return attrs
 
 
+class PlayerCheckinSerializer(PlayerLookupSerializer):
+    """The public check-in form: who, how long, and which rig."""
+
+    duration_minutes = serializers.ChoiceField(choices=DURATION_CHOICES)
+    rig = serializers.SlugRelatedField(
+        slug_field="code", queryset=Rig.objects.filter(is_active=True),
+        error_messages={"does_not_exist": "That rig is no longer available. Pick another one."},
+    )
+
+
 class PublicPlayerSerializer(serializers.ModelSerializer):
     """What a player sees about themselves: contact details are masked,
     because logging in only needs one identifier."""

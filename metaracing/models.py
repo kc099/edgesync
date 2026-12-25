@@ -22,7 +22,11 @@ from django.utils import timezone
 PERSONA_CHOICES = [(v, v) for v in ("Gamer", "Gaming Streamer", "Racer", "Exploring Simulators")]
 BIRTH_YEARS_CHOICES = [(v, v) for v in ("1980-89", "1990-99", "2000-2009", "2010-19", "2020+")]
 GAME_OPTIONS = ["Simulator Racing", "RC Car", "VR", "Playstation"]
-DURATION_CHOICES = [(15, "15 min"), (20, "20 min"), (30, "30 min"), (60, "1 hr"), (90, "1.5 hr"), (120, "2 hr")]
+DURATION_OVER_3H = 181  # stored for "3 hr+": longer than 3 hours, exact time not known
+DURATION_CHOICES = [
+    (15, "15 min"), (20, "20 min"), (30, "30 min"), (60, "1 hr"), (90, "1.5 hr"),
+    (120, "2 hr"), (150, "2.5 hr"), (180, "3 hr"), (DURATION_OVER_3H, "3 hr+"),
+]
 
 
 class Player(models.Model):
@@ -105,7 +109,7 @@ class PlaySession(models.Model):
     """One visit: a player checked in during one schedule slot.
 
     Counted once per player per slot (unique constraint), however many times
-    the player logs in or a rig reports games during that slot.
+    the player checks in or a rig reports games during that slot.
     """
 
     SOURCE_PLAYER = "player"
@@ -113,7 +117,7 @@ class PlaySession(models.Model):
     SOURCE_STAFF = "staff"
     SOURCE_IMPORT = "import"
     SOURCE_CHOICES = [
-        (SOURCE_PLAYER, "Player logged in"),
+        (SOURCE_PLAYER, "Player checked in"),
         (SOURCE_RIG, "Reported by rig"),
         (SOURCE_STAFF, "Entered by staff"),
         (SOURCE_IMPORT, "Imported from the Google Form"),

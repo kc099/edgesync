@@ -5,11 +5,12 @@ from . import views
 urlpatterns = [
     # Public
     path("schedule/", views.schedule_day, name="mr-schedule"),
+    path("rigs/", views.public_rigs, name="mr-rigs"),
     # Players
     path("players/", views.player_register, name="mr-player-register"),
     path("players/lookup/", views.player_lookup, name="mr-player-lookup"),
+    path("players/checkin/", views.player_checkin, name="mr-player-checkin"),
     path("players/me/", views.player_me, name="mr-player-me"),
-    path("players/me/checkin/", views.player_checkin, name="mr-player-checkin"),
     # Rigs (X-Rig-Key)
     path("rig/checkins/", views.rig_checkin, name="mr-rig-checkin"),
     # MetaRacing admin (StaffAccount token)

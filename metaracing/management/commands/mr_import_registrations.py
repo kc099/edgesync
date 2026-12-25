@@ -25,7 +25,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from rest_framework.serializers import ValidationError
 
-from metaracing.models import BIRTH_YEARS_CHOICES, GAME_OPTIONS, PERSONA_CHOICES, PlaySession, Player
+from metaracing.models import BIRTH_YEARS_CHOICES, DURATION_CHOICES, GAME_OPTIONS, PERSONA_CHOICES, PlaySession, Player
 from metaracing.schedule import VENUE_TZ
 from metaracing.serializers import normalize_phone
 
@@ -89,7 +89,7 @@ def parse_duration(value):
         return None
     amount, unit = float(m.group(1)), m.group(2).lower()
     minutes = round(amount if unit.startswith("m") else amount * 60)
-    return minutes if minutes in (15, 20, 30, 60, 90, 120) else None
+    return minutes if minutes in dict(DURATION_CHOICES) else None
 
 
 def parse_datetime(value):

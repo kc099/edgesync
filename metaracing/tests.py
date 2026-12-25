@@ -130,19 +130,56 @@ class MetaRacingAPITests(TestCase):
         self.assertIn("email", self.register(phone="9123456789", email="ASHA@example.com").json())
         self.assertEqual(Player.objects.count(), 1)
 
-    def test_login_with_phone_or_email_counts_once_per_slot(self):
-        with at(*MON, 8):  # before opening: registered, no session
+    def checkin(self, identifier="9876543210", **kw):
+        body = {"identifier": identifier, "duration_minutes": 60, "rig": "rig-1", **kw}
+        return self.client.post(f"{BASE}/players/checkin/", body, format="json")
+
+    def test_login_shows_history_but_counts_nothing(self):
+        with at(*MON, 9, 30):
+            self.register()
+        with at(*MON, 11, 5):
+            for who in ("9876543210", "+91 98765-43210", "ASHA@example.com"):
+                r = self.login(who)
+                self.assertEqual(r.status_code, 200)
+                self.assertNotIn("checkin", r.json())
+                self.assertEqual(len(r.json()["sessions"]), 1)
+                self.assertFalse(r.json()["status"]["checked_in"])
+        self.assertEqual(PlaySession.objects.count(), 1)
+
+    def test_checkin_without_login_counts_once_per_slot(self):
+        with at(*MON, 8):  # before opening
             self.assertEqual(self.register().json()["checkin"], {"status": "closed"})
+            self.assertEqual(self.checkin().status_code, 409)
+        self.assertEqual(PlaySession.objects.count(), 0)
         with at(*MON, 10, 5):
-            self.assertEqual(self.login("9876543210").json()["checkin"]["status"], "counted")
-        with at(*MON, 10, 50):
-            self.assertEqual(self.login("ASHA@example.com").json()["checkin"]["status"], "already_counted")
-            self.assertEqual(self.login("+91 98765-43210").json()["checkin"]["status"], "already_counted")
-        with at(*MON, 11, 0):
-            r = self.login("asha@example.com")
-        self.assertEqual(r.json()["checkin"], {"status": "counted", "slot": {"date": "2026-12-28", "start": "11:00", "end": "12:00"}})
+            r = self.checkin(duration_minutes=181)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json(), {
+            "status": "counted", "name": "Asha Rao", "slot": {"date": "2026-12-28", "start": "10:00", "end": "11:00"},
+            "duration_minutes": 181, "rig": {"code": "rig-1", "name": "Rig 1"},
+        })
+        with at(*MON, 10, 50):  # again: not a second session; play time and rig updated
+            rig2 = Rig.objects.create(code="rig-2", name="Rig 2", key_hash="y")
+            r = self.checkin("asha@example.com", duration_minutes=15, rig="rig-2")
+        self.assertEqual((r.status_code, r.json()["status"]), (200, "already_counted"))
+        session = PlaySession.objects.get()
+        self.assertEqual((session.duration_minutes, session.rig, session.source), (15, rig2, "player"))
+        with at(*MON, 11):
+            self.assertEqual(self.checkin().json()["status"], "counted")
         self.assertEqual(PlaySession.objects.count(), 2)
-        self.assertEqual(len(r.json()["sessions"]), 2)
+
+    def test_checkin_errors_and_public_rigs(self):
+        Rig.objects.create(code="old", name="Old rig", key_hash="x", is_active=False)
+        self.assertEqual(self.client.get(f"{BASE}/rigs/").json(), [{"code": "rig-1", "name": "Rig 1"}])
+        with at(*MON, 10):
+            self.assertEqual(self.checkin("9000000000").status_code, 404)
+            self.register()
+            self.assertIn("identifier", self.checkin("123").json())
+            self.assertIn("duration_minutes", self.checkin(duration_minutes=45).json())
+            self.assertIn("duration_minutes", self.checkin(duration_minutes=None).json())
+            self.assertIn("rig", self.checkin(rig="old").json())
+            self.assertIn("rig", self.checkin(rig=None).json())
+            self.assertIn("rig", self.checkin(rig="nope").json())
 
     def test_login_errors(self):
         self.assertEqual(self.login("9000000000").status_code, 404)
@@ -154,7 +191,7 @@ class MetaRacingAPITests(TestCase):
             self.register()
         self.assertEqual(self.client.post(f"{BASE}/players/lookup/", {"phone": "9876543210"}, format="json").status_code, 200)
 
-    def test_me_and_checkin_button(self):
+    def test_me_shows_slot_status(self):
         with at(*MON, 8):
             token = self.register().json()["token"]
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
@@ -162,9 +199,8 @@ class MetaRacingAPITests(TestCase):
             me = self.client.get(f"{BASE}/players/me/").json()
             self.assertEqual(me["status"]["current_slot"]["start"], "09:00")
             self.assertFalse(me["status"]["checked_in"])
-            r = self.client.post(f"{BASE}/players/me/checkin/").json()
-            self.assertEqual(r["checkin"]["status"], "counted")
-            self.assertTrue(r["status"]["checked_in"])
+            self.checkin()
+            self.assertTrue(self.client.get(f"{BASE}/players/me/").json()["status"]["checked_in"])
         self.client.credentials(HTTP_AUTHORIZATION="Bearer garbage")
         self.assertEqual(self.client.get(f"{BASE}/players/me/").status_code, 401)
 
